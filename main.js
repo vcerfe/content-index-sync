@@ -15,6 +15,7 @@ const DEFAULT_SETTINGS = {
   todoPath: ".obsidian/plugins/content-index-sync/runtime/TODO.md",
   tasksPath: ".obsidian/plugins/content-index-sync/runtime/tasks.json",
   logPath: ".obsidian/plugins/content-index-sync/runtime/obsidian-plugin.log",
+  fileOpenMode: "replace",
   lastAutoRunDate: "",
   lastRunAt: "",
   lastStatus: "not_run",
@@ -286,10 +287,12 @@ module.exports = class ContentIndexSyncPlugin extends Plugin {
   async openTask(task) {
     await this.rememberTask(task);
     if (task.source_exists) {
-      await this.openVaultFile(task.source_note, false);
+      await this.openVaultFile(task.source_note);
+      new Notice(task.action_hint || "请整理该源笔记的索引条目。", 7000);
+      return;
     }
-    await this.openVaultFile(task.owner_index, true);
-    new Notice(task.action_hint || "请整理该索引条目。", 7000);
+    await this.openVaultFile(task.owner_index);
+    new Notice(task.action_hint || "请确认该索引条目。", 7000);
   }
 
   async rememberTask(task) {
@@ -316,7 +319,7 @@ module.exports = class ContentIndexSyncPlugin extends Plugin {
       return;
     }
     const ownerIndex = ownerIndexForNote(active.path);
-    await this.openVaultFile(ownerIndex, true);
+    await this.openVaultFile(ownerIndex);
   }
 
   showTodoReport() {
@@ -365,14 +368,24 @@ module.exports = class ContentIndexSyncPlugin extends Plugin {
     return fs.readFileSync(fullPath, "utf8");
   }
 
-  async openVaultFile(relPath, split) {
+  async openVaultFile(relPath, options) {
     const file = this.app.vault.getAbstractFileByPath(relPath);
     if (!file) {
       new Notice(`找不到文件：${relPath}`, 7000);
       return;
     }
-    const leaf = split ? this.app.workspace.getLeaf("split") : this.app.workspace.getLeaf(false);
+    const leaf = this.getLeafForOpenMode(resolveFileOpenMode(this.settings.fileOpenMode, options));
     await leaf.openFile(file);
+  }
+
+  getLeafForOpenMode(mode) {
+    if (mode === "tab") {
+      return this.app.workspace.getLeaf("tab");
+    }
+    if (mode === "split") {
+      return this.app.workspace.getLeaf("split");
+    }
+    return this.app.workspace.getLeaf(false);
   }
 
   updateStatusBar() {
@@ -461,6 +474,21 @@ class ContentIndexSyncSettingTab extends PluginSettingTab {
           this.plugin.settings.dailyArgs = value.trim() || DEFAULT_SETTINGS.dailyArgs;
           await this.plugin.saveSettings();
         })
+      );
+
+    new Setting(containerEl)
+      .setName("文件打开方式")
+      .setDesc("插件打开源笔记或内容索引时使用的标签页策略。")
+      .addDropdown((dropdown) =>
+        dropdown
+          .addOption("replace", "覆盖当前标签页")
+          .addOption("tab", "新标签页")
+          .addOption("split", "右侧分屏")
+          .setValue(normalizeFileOpenMode(this.plugin.settings.fileOpenMode))
+          .onChange(async (value) => {
+            this.plugin.settings.fileOpenMode = normalizeFileOpenMode(value);
+            await this.plugin.saveSettings();
+          })
       );
 
     new Setting(containerEl)
@@ -556,7 +584,7 @@ class TaskDashboardModal extends Modal {
       });
 
       const groupActions = details.createDiv({ cls: "content-index-sync-task-actions" });
-      groupActions.createEl("button", { text: "打开索引" }).onclick = () => this.plugin.openVaultFile(group.ownerIndex, true);
+      groupActions.createEl("button", { text: "打开索引" }).onclick = () => this.plugin.openVaultFile(group.ownerIndex);
       groupActions.createEl("button", { text: "同步此文件夹" }).onclick = () =>
         this.plugin.syncFolder(group.folder, "指定文件夹内容索引同步");
 
@@ -580,16 +608,15 @@ class TaskDashboardModal extends Modal {
           });
           row.createEl("div", { text: task.action_hint || "", cls: "content-index-sync-task-hint" });
           const buttons = row.createDiv({ cls: "content-index-sync-task-actions" });
-          buttons.createEl("button", { text: "同时打开" }).onclick = () => this.plugin.openTask(task);
           if (task.source_exists) {
             buttons.createEl("button", { text: "源笔记" }).onclick = async () => {
               await this.plugin.rememberTask(task);
-              await this.plugin.openVaultFile(task.source_note, false);
+              await this.plugin.openVaultFile(task.source_note);
             };
           }
           buttons.createEl("button", { text: "索引" }).onclick = async () => {
             await this.plugin.rememberTask(task);
-            await this.plugin.openVaultFile(task.owner_index, true);
+            await this.plugin.openVaultFile(task.owner_index);
           };
         }
       }
@@ -765,6 +792,20 @@ function normalizeVaultPath(value) {
   return String(value || "").trim().replace(/\\/g, "/").replace(/^\.\/+/, "");
 }
 
+function normalizeFileOpenMode(value) {
+  return ["replace", "tab", "split"].includes(value) ? value : DEFAULT_SETTINGS.fileOpenMode;
+}
+
+function resolveFileOpenMode(defaultMode, options) {
+  if (typeof options === "string") {
+    return normalizeFileOpenMode(options);
+  }
+  if (options && typeof options === "object" && typeof options.mode === "string") {
+    return normalizeFileOpenMode(options.mode);
+  }
+  return normalizeFileOpenMode(defaultMode);
+}
+
 function migrateLegacySettings(settings) {
   let changed = false;
   let migratedScriptPath = false;
@@ -803,6 +844,10 @@ function migrateLegacySettings(settings) {
   }
   if (typeof settings.lastOpenedTaskAt !== "string") {
     settings.lastOpenedTaskAt = "";
+    changed = true;
+  }
+  if (normalizeFileOpenMode(settings.fileOpenMode) !== settings.fileOpenMode) {
+    settings.fileOpenMode = DEFAULT_SETTINGS.fileOpenMode;
     changed = true;
   }
 
