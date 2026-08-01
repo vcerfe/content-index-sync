@@ -195,6 +195,7 @@ class IndexEntry:
 class Plan:
     root: Path
     state_path: Path
+    scope_rel: str
     old_state: dict[str, Any]
     files: dict[str, FileRecord]
     indexes: dict[str, dict[str, Any]]
@@ -699,13 +700,14 @@ def build_plan(
                     "children": [],
                 },
             )
+    writable_index_paths = set(index_paths)
     if create_indexes:
-        index_paths |= set(indexes)
+        writable_index_paths |= {rel for rel in indexes if index_is_under_scope(rel, scope_rel)}
     index_text_updates, index_creates, warnings = build_index_updates(
         root,
         files,
         indexes,
-        index_paths,
+        writable_index_paths,
         parsed_note_entries,
         parsed_child_entries,
         migrate=migrate,
@@ -716,13 +718,14 @@ def build_plan(
     return Plan(
         root=root,
         state_path=state_path,
+        scope_rel=scope_rel,
         old_state=old_state,
         files=files,
         indexes=indexes,
         parsed_note_entries=parsed_note_entries,
         parsed_child_entries=parsed_child_entries,
         actual_index_paths=actual_index_paths,
-        index_paths=index_paths,
+        index_paths=writable_index_paths,
         new_files=new_files,
         changed_files=changed_files,
         missing_files=missing_files,
@@ -804,8 +807,9 @@ def build_index_updates(
     updates: dict[str, str] = {}
     creates: set[str] = set()
     warnings: list[str] = []
-    for index_rel, index_meta in sorted(indexes.items()):
-        if not create_indexes and index_rel not in index_paths:
+    for index_rel in sorted(index_paths):
+        index_meta = indexes.get(index_rel)
+        if index_meta is None:
             continue
         path = rel_to_path(root, index_rel)
         exists = path.exists()
@@ -1089,19 +1093,65 @@ def find_largest_entry_range(lines: list[str], *, child: bool) -> tuple[int, int
 
 
 def state_from_plan(plan: Plan) -> dict[str, Any]:
+    files = {rel: record.to_json() for rel, record in sorted(plan.files.items())}
+    indexes = {
+        rel: {k: v for k, v in meta.items() if k != "children"}
+        for rel, meta in sorted(plan.indexes.items())
+        if index_is_under_scope(rel, plan.scope_rel)
+    }
+
+    if plan.scope_rel:
+        old_files = dict(plan.old_state.get("files", {}))
+        for rel in list(old_files):
+            if is_under_scope(rel, plan.scope_rel):
+                old_files.pop(rel, None)
+        old_files.update(files)
+
+        old_indexes = dict(plan.old_state.get("indexes", {}))
+        for rel in list(old_indexes):
+            if index_is_under_scope(rel, plan.scope_rel):
+                old_indexes.pop(rel, None)
+        old_indexes.update(indexes)
+
+        files = {rel: old_files[rel] for rel in sorted(old_files)}
+        indexes = {rel: old_indexes[rel] for rel in sorted(old_indexes)}
+
     return {
         "version": 1,
         "generated_at": now_iso(),
         "state_path": path_to_rel(plan.root, plan.state_path),
-        "files": {rel: record.to_json() for rel, record in sorted(plan.files.items())},
-        "indexes": {
-            rel: {k: v for k, v in meta.items() if k != "children"}
-            for rel, meta in sorted(plan.indexes.items())
-        },
+        "files": files,
+        "indexes": indexes,
     }
 
 
-def write_plan(plan: Plan) -> None:
+def todo_reset_count(plan: Plan) -> int:
+    count = 0
+    for rel, record in plan.files.items():
+        existing = first_entry(plan.parsed_note_entries, rel)
+        if existing and summary_status(existing.summary) == "done" and record.summary_status == "todo":
+            count += 1
+    return count
+
+
+def large_todo_reset_threshold(source_count: int) -> int:
+    return max(LARGE_TODO_RESET_LIMIT, int(source_count * LARGE_TODO_RESET_RATIO))
+
+
+def assert_safe_to_write(plan: Plan, *, allow_large_todo_reset: bool = False) -> None:
+    source_count = sum(1 for record in plan.files.values() if record.file_status == "present")
+    reset_count = todo_reset_count(plan)
+    threshold = large_todo_reset_threshold(source_count)
+    if not allow_large_todo_reset and reset_count > threshold:
+        raise RuntimeError(
+            "large_todo_reset: refusing to reset "
+            f"{reset_count} existing summaries to {TODO_MARKER} "
+            f"(threshold {threshold}). Re-run with --allow-large-todo-reset only after manual review."
+        )
+
+
+def write_plan(plan: Plan, *, allow_large_todo_reset: bool = False) -> None:
+    assert_safe_to_write(plan, allow_large_todo_reset=allow_large_todo_reset)
     for index_rel, text in sorted(plan.index_text_updates.items()):
         write_text_atomic(rel_to_path(plan.root, index_rel), text)
     write_json_atomic(plan.state_path, state_from_plan(plan))
@@ -1122,6 +1172,7 @@ def summarize_plan(plan: Plan) -> dict[str, int]:
         "warnings": len(plan.warnings),
         "todo": sum(1 for record in plan.files.values() if record.summary_status == "todo"),
         "review": sum(1 for record in plan.files.values() if record.summary_status == "review"),
+        "todo_resets": todo_reset_count(plan),
     }
     return statuses
 
@@ -1437,6 +1488,84 @@ def run_self_test() -> None:
         write_plan(plan)
         assert (root / "B" / INDEX_FILENAME).exists()
         assert (c / INDEX_FILENAME).exists()
+
+        x = root / "X"
+        y = root / "Y"
+        x.mkdir()
+        y.mkdir()
+        (x / "x.md").write_text("x\n", encoding="utf-8")
+        (y / "y.md").write_text("y\n", encoding="utf-8")
+        plan = build_plan(root, state_path, migrate=True)
+        write_plan(plan)
+        full_state = load_state(state_path)
+        assert "X/x.md" in full_state["files"]
+        assert "Y/y.md" in full_state["files"]
+        root_index_path = root / INDEX_FILENAME
+        root_index_before = root_index_path.read_text(encoding="utf-8")
+
+        (x / "x.md").write_text("x changed\n", encoding="utf-8")
+        scoped_plan = build_plan(root, state_path, "X", migrate=True)
+        assert "X/x.md" in scoped_plan.files
+        assert "Y/y.md" not in scoped_plan.files
+        write_plan(scoped_plan)
+        scoped_state = load_state(state_path)
+        assert "X/x.md" in scoped_state["files"]
+        assert "Y/y.md" in scoped_state["files"]
+        assert len(scoped_state["files"]) == len(full_state["files"])
+        assert root_index_path.read_text(encoding="utf-8") == root_index_before
+
+        fake_files: dict[str, FileRecord] = {}
+        fake_entries: dict[str, list[IndexEntry]] = {}
+        for idx in range(30):
+            rel = f"Guard/n{idx}.md"
+            fake_files[rel] = FileRecord(
+                rel=rel,
+                hash=f"hash-{idx}",
+                size=1,
+                mtime_ns=idx,
+                owner_index="Guard/内容索引.md",
+                summary_status="todo",
+                summary=TODO_MARKER,
+            )
+            fake_entries[rel] = [
+                IndexEntry(
+                    index_rel="Guard/内容索引.md",
+                    target_rel=rel,
+                    title=f"n{idx}",
+                    summary=f"done summary {idx}",
+                    kind="note",
+                    line_no=idx + 1,
+                )
+            ]
+        fake_plan = Plan(
+            root=root,
+            state_path=state_path,
+            scope_rel="",
+            old_state={"version": 1, "files": {}, "indexes": {}},
+            files=fake_files,
+            indexes={},
+            parsed_note_entries=fake_entries,
+            parsed_child_entries={},
+            actual_index_paths=set(),
+            index_paths=set(),
+            new_files=set(fake_files),
+            changed_files=set(),
+            missing_files=set(),
+            moved_files={},
+            pruned_missing=set(),
+            index_text_updates={},
+            index_creates=set(),
+            warnings=[],
+        )
+        assert todo_reset_count(fake_plan) == 30
+        try:
+            assert_safe_to_write(fake_plan)
+        except RuntimeError as exc:
+            assert "large_todo_reset" in str(exc)
+        else:
+            raise AssertionError("large_todo_reset guard did not fire")
+        assert_safe_to_write(fake_plan, allow_large_todo_reset=True)
+
         validation = validate(root, "", include_gitignored=False)
         assert not validation["duplicate_coverage"]
     print("self-test: ok")
@@ -1467,6 +1596,11 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
         if name == "sync":
             cmd.add_argument("--write", action="store_true", help="Write index and state changes.")
             cmd.add_argument("--todo-report", action="store_true", help="Write runtime/TODO.md after sync.")
+            cmd.add_argument(
+                "--allow-large-todo-reset",
+                action="store_true",
+                help="Allow many existing summaries to be reset to INDEX_TODO after manual review.",
+            )
 
     validate_cmd = sub.add_parser("validate")
     validate_cmd.add_argument("--show-paths", action="store_true")
@@ -1510,7 +1644,11 @@ def main(argv: list[str] | None = None) -> int:
         print_plan_summary(plan, show_paths=args.show_paths)
         if args.command == "sync":
             if args.write:
-                write_plan(plan)
+                try:
+                    write_plan(plan, allow_large_todo_reset=args.allow_large_todo_reset)
+                except RuntimeError as exc:
+                    print(f"error: {exc}", file=sys.stderr)
+                    return 2
                 print("written: yes")
                 if args.todo_report:
                     todo_path = rel_to_path(root, TODO_REL)
