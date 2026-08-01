@@ -72,11 +72,13 @@ NON_CONTENT_ROOTS = {
 
 ENTRY_RE = re.compile(
     r"^(?P<indent>\s*)(?P<num>\d+)\.\s+"
-    r"\[(?P<title>.*?)\]\((?P<link>.*?)\)\s*[：:]\s*(?P<summary>.*)$"
+    r"\[(?P<title>.*?)\]\((?P<link><[^>]*>|(?:\\\)|[^)])*)\)"
+    r"\s*(?P<link_meta>[（(][^：:\n]*[）)])?\s*[：:]\s*(?P<summary>.*)$"
 )
 BULLET_RE = re.compile(
     r"^(?P<indent>\s*)[-*+]\s+"
-    r"\[(?P<title>.*?)\]\((?P<link>.*?)\)\s*[：:]\s*(?P<summary>.*)$"
+    r"\[(?P<title>.*?)\]\((?P<link><[^>]*>|(?:\\\)|[^)])*)\)"
+    r"\s*(?P<link_meta>[（(][^：:\n]*[）)])?\s*[：:]\s*(?P<summary>.*)$"
 )
 
 
@@ -189,6 +191,7 @@ class IndexEntry:
     summary: str
     kind: str
     line_no: int
+    link_meta: str = ""
 
 
 @dataclasses.dataclass
@@ -490,6 +493,7 @@ def parse_index_entries(root: Path, index_rel: str) -> tuple[list[IndexEntry], l
             summary=match.group("summary").strip(),
             kind=kind,
             line_no=line_no,
+            link_meta=(match.group("link_meta") or "").strip(),
         )
         if kind == "child":
             child_entries.append(entry)
@@ -544,6 +548,17 @@ def add_marker(marker: str, summary: str | None) -> str:
 def first_entry(entries: dict[str, list[IndexEntry]], rel: str) -> IndexEntry | None:
     values = entries.get(rel)
     return values[0] if values else None
+
+
+def first_entry_in_index(entries: dict[str, list[IndexEntry]], rel: str, index_rel: str) -> IndexEntry | None:
+    for entry in entries.get(rel, []):
+        if entry.index_rel == index_rel:
+            return entry
+    return first_entry(entries, rel)
+
+
+def entries_in_index(entries: dict[str, list[IndexEntry]], index_rel: str) -> list[IndexEntry]:
+    return [entry for values in entries.values() for entry in values if entry.index_rel == index_rel]
 
 
 def detect_unique_moves(
@@ -833,7 +848,7 @@ def build_index_updates(
             text = migrate_index_text(text)
 
         for block_name, desired_text in (
-            ("children", render_children_block(index_rel, children, parsed_child_entries)),
+            ("children", render_children_block(root, index_rel, children, parsed_child_entries)),
             ("notes", render_notes_block(index_rel, notes, parsed_note_entries)),
         ):
             if has_block(text, block_name):
@@ -943,18 +958,28 @@ def render_new_index(index_rel: str) -> str:
 
 
 def render_children_block(
+    root: Path,
     index_rel: str,
     child_index_rels: list[str],
     parsed_child_entries: dict[str, list[IndexEntry]],
 ) -> str:
     lines = []
     existing_order = order_from_entries(parsed_child_entries)
+    existing_targets = set(child_index_rels)
+    for entry in entries_in_index(parsed_child_entries, index_rel):
+        if entry.target_rel in existing_targets:
+            continue
+        if rel_to_path(root, entry.target_rel).exists():
+            child_index_rels.append(entry.target_rel)
+            existing_targets.add(entry.target_rel)
     child_index_rels = sort_targets_with_existing_order(child_index_rels, existing_order)
     for child_index_rel in child_index_rels:
-        existing = first_entry(parsed_child_entries, child_index_rel)
+        existing = first_entry_in_index(parsed_child_entries, child_index_rel, index_rel)
         title = existing.title if existing else PurePosixPath(dir_rel_for_index(child_index_rel)).name
         summary = existing.summary if existing else TODO_MARKER
-        lines.append(f"- [{escape_title(title)}]({format_link(relative_link(index_rel, child_index_rel))})：{summary}")
+        link_meta = existing.link_meta if existing else ""
+        link = format_link(relative_link(index_rel, child_index_rel))
+        lines.append(f"- [{escape_title(title)}]({link}){link_meta}：{summary}")
     return "\n".join(lines)
 
 
@@ -1565,6 +1590,36 @@ def run_self_test() -> None:
         else:
             raise AssertionError("large_todo_reset guard did not fire")
         assert_safe_to_write(fake_plan, allow_large_todo_reset=True)
+
+        odd_link = "- [Odd](<Odd)/内容索引.md>)（1 篇）：odd summary"
+        odd_match = BULLET_RE.match(odd_link)
+        assert odd_match
+        assert odd_match.group("link") == "<Odd)/内容索引.md>"
+        assert odd_match.group("link_meta") == "（1 篇）"
+        assert odd_match.group("summary") == "odd summary"
+
+        with (root / ".gitignore").open("a", encoding="utf-8") as gitignore:
+            gitignore.write("/ManualParent/IgnoredChild\n")
+        manual_parent = root / "ManualParent"
+        ignored_child = manual_parent / "IgnoredChild"
+        ignored_child.mkdir(parents=True)
+        (manual_parent / "parent.md").write_text("parent\n", encoding="utf-8")
+        (ignored_child / INDEX_FILENAME).write_text("# ignored child\n", encoding="utf-8")
+        (manual_parent / INDEX_FILENAME).write_text(
+            "# ManualParent 内容索引\n\n"
+            "## 子文件夹\n\n"
+            "<!-- INDEX:BEGIN children -->\n"
+            "- [IgnoredChild](IgnoredChild/内容索引.md)（2 篇）：manual child summary\n"
+            "<!-- INDEX:END children -->\n\n"
+            "## 笔记\n\n"
+            "<!-- INDEX:BEGIN notes -->\n"
+            "<!-- INDEX:END notes -->\n",
+            encoding="utf-8",
+        )
+        plan = build_plan(root, state_path, migrate=True)
+        write_plan(plan)
+        text = (manual_parent / INDEX_FILENAME).read_text(encoding="utf-8")
+        assert "- [IgnoredChild](IgnoredChild/内容索引.md)（2 篇）：manual child summary" in text
 
         validation = validate(root, "", include_gitignored=False)
         assert not validation["duplicate_coverage"]

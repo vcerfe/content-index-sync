@@ -32,6 +32,12 @@ Content Index Sync 用于维护 vault 中的 `内容索引.md`。它会在 Obsid
 
 如果一次写入会把大量已有摘要重置为 `INDEX_TODO`，命令会中止并显示 `large_todo_reset`。只有在确认要重建摘要占位时，才通过命令行添加 `--allow-large-todo-reset`。
 
+## 托管区块边界
+
+插件会重写 `<!-- INDEX:BEGIN notes -->` 和 `<!-- INDEX:BEGIN children -->` 管理区块内的条目。子文件夹条目支持保留链接后的篇数说明，例如 `（50 篇）`。
+
+已存在且目标文件仍存在的子索引链接会保留，不会仅因为该子目录不在默认同步范围内而被删除。
+
 ## 索引标识
 
 | 标识 | 含义 | 人工处理方式 |
