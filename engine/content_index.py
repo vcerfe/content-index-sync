@@ -35,6 +35,8 @@ REVIEW_MARKER = "INDEX_REVIEW"
 MISSING_MARKER = "INDEX_MISSING"
 MOVED_MARKER = "INDEX_MOVED?"
 PRIVATE_MARKER = "INDEX_PRIVATE"
+LARGE_TODO_RESET_LIMIT = 25
+LARGE_TODO_RESET_RATIO = 0.1
 KNOWN_MARKERS = (
     TODO_MARKER,
     REVIEW_MARKER,
@@ -272,6 +274,10 @@ def is_under_scope(rel: str, scope_rel: str) -> bool:
     if not scope_rel:
         return True
     return rel == scope_rel or rel.startswith(scope_rel.rstrip("/") + "/")
+
+
+def index_is_under_scope(index_rel: str, scope_rel: str) -> bool:
+    return is_under_scope(dir_rel_for_index(index_rel), scope_rel)
 
 
 def should_skip_parts(parts: tuple[str, ...]) -> bool:
