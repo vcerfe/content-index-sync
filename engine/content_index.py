@@ -22,8 +22,10 @@ from typing import Any, Iterable
 
 
 INDEX_FILENAME = "内容索引.md"
-STATE_REL = ".content-index/runtime/state.json"
-TODO_REL = ".content-index/runtime/TODO.md"
+STATE_REL = ".obsidian/plugins/content-index-sync/runtime/state.json"
+TODO_REL = ".obsidian/plugins/content-index-sync/runtime/TODO.md"
+TASKS_REL = ".obsidian/plugins/content-index-sync/runtime/tasks.json"
+LEGACY_STATE_REL = ".content-index/runtime/state.json"
 
 BEGIN_TEMPLATE = "<!-- INDEX:BEGIN {name} -->"
 END_TEMPLATE = "<!-- INDEX:END {name} -->"
@@ -1257,6 +1259,89 @@ def write_todo_report(root: Path, state_path: Path, todo_path: Path, *, limit: i
     return path_to_rel(root, todo_path)
 
 
+def task_reason(record: FileRecord) -> str:
+    if record.summary_status == "todo":
+        return "new_or_unindexed_note"
+    if record.summary_status == "review":
+        return "source_changed"
+    if record.summary_status == "missing":
+        return "source_missing"
+    if record.summary_status == "moved":
+        return "possible_move"
+    if record.summary_status == "private":
+        return "private_placeholder"
+    return "unknown"
+
+
+def task_action_hint(record: FileRecord) -> str:
+    if record.summary_status == "todo":
+        return "阅读源笔记，然后在 owner_index 中把 INDEX_TODO 替换为真实摘要。"
+    if record.summary_status == "review":
+        return "复核旧摘要是否仍准确；准确则删除 INDEX_REVIEW 前缀，不准确则重写摘要。"
+    if record.summary_status == "missing":
+        return "确认源笔记是移动、误删还是确实删除；确实删除后再使用 prune-missing。"
+    if record.summary_status == "moved":
+        return "确认移动或改名是否正确，必要时运行同步保留原摘要。"
+    if record.summary_status == "private":
+        return "仅在本地私密维护场景中处理，不在公开报告中暴露标题或摘要。"
+    return "检查该条目的索引状态。"
+
+
+def index_line_hints(root: Path, owner_indexes: set[str]) -> dict[tuple[str, str], int]:
+    hints: dict[tuple[str, str], int] = {}
+    for index_rel in owner_indexes:
+        for entry in parse_index_entries(root, index_rel)[0]:
+            hints[(index_rel, entry.target_rel)] = entry.line_no
+    return hints
+
+
+def build_tasks(root: Path, state_path: Path, *, limit: int | None = None) -> list[dict[str, Any]]:
+    state = load_state(state_path)
+    records = [FileRecord(**record) for record in state.get("files", {}).values()]
+    records = [
+        record
+        for record in records
+        if record.summary_status in {"todo", "review", "missing", "moved", "private"}
+        or any(marker in record.summary for marker in KNOWN_MARKERS)
+    ]
+    records.sort(key=lambda record: (record.summary_status, record.owner_index, record.rel))
+    if limit is not None:
+        records = records[:limit]
+
+    hints = index_line_hints(root, {record.owner_index for record in records})
+    tasks: list[dict[str, Any]] = []
+    for number, record in enumerate(records, start=1):
+        source_path = rel_to_path(root, record.rel)
+        tasks.append(
+            {
+                "id": f"task-{number:05d}",
+                "status": record.summary_status,
+                "reason": task_reason(record),
+                "source_note": record.rel,
+                "owner_index": record.owner_index,
+                "title": record.title or PurePosixPath(record.rel).stem,
+                "summary": record.summary,
+                "line_hint": hints.get((record.owner_index, record.rel)),
+                "source_exists": source_path.exists(),
+                "previous_path": record.previous_path,
+                "action_hint": task_action_hint(record),
+            }
+        )
+    return tasks
+
+
+def write_tasks_file(root: Path, state_path: Path, tasks_path: Path, *, limit: int | None) -> str:
+    tasks = build_tasks(root, state_path, limit=limit)
+    payload = {
+        "version": 1,
+        "generated_at": now_iso(),
+        "task_count": len(tasks),
+        "tasks": tasks,
+    }
+    write_json_atomic(tasks_path, payload)
+    return path_to_rel(root, tasks_path)
+
+
 def run_migrate(root: Path, scope_rel: str, *, include_gitignored: bool, write: bool) -> int:
     index_paths = collect_index_paths(root, scope_rel, include_gitignored)
     changed: dict[str, str] = {}
@@ -1281,7 +1366,10 @@ def run_self_test() -> None:
     with tempfile.TemporaryDirectory(prefix="content-index-test-") as tmp:
         root = Path(tmp)
         (root / ".git").mkdir()
-        (root / ".gitignore").write_text("/.content-index/runtime/\n", encoding="utf-8")
+        (root / ".gitignore").write_text(
+            "/.obsidian/plugins/content-index-sync/runtime/\n",
+            encoding="utf-8",
+        )
         a = root / "A"
         a.mkdir()
         (a / "old.md").write_text("first\n", encoding="utf-8")
@@ -1381,6 +1469,11 @@ def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv or sys.argv[1:])
     root = find_vault_root(Path(args.root))
     state_path = rel_to_path(root, args.state) if not Path(args.state).is_absolute() else Path(args.state)
+    if args.state == STATE_REL and not state_path.exists():
+        legacy_state_path = rel_to_path(root, LEGACY_STATE_REL)
+        if legacy_state_path.exists():
+            state_path.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(legacy_state_path, state_path)
     scope_rel = normalize_rel_string(args.scope)
 
     if args.command == "self-test":
@@ -1404,8 +1497,11 @@ def main(argv: list[str] | None = None) -> int:
                 print("written: yes")
                 if args.todo_report:
                     todo_path = rel_to_path(root, TODO_REL)
+                    tasks_path = rel_to_path(root, TASKS_REL)
                     report_rel = write_todo_report(root, state_path, todo_path, limit=None)
+                    tasks_rel = write_tasks_file(root, state_path, tasks_path, limit=None)
                     print(f"todo_report: {report_rel}")
+                    print(f"tasks_json: {tasks_rel}")
             else:
                 print("written: no")
         return 0
@@ -1436,7 +1532,10 @@ def main(argv: list[str] | None = None) -> int:
             print("written: no")
         else:
             report_rel = write_todo_report(root, state_path, todo_path, limit=args.limit)
+            tasks_path = rel_to_path(root, TASKS_REL)
+            tasks_rel = write_tasks_file(root, state_path, tasks_path, limit=args.limit)
             print(f"written: {report_rel}")
+            print(f"tasks_json: {tasks_rel}")
         return 0
 
     if args.command == "migrate":

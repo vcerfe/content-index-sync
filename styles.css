@@ -3,3 +3,38 @@
   overflow: auto;
   white-space: pre-wrap;
 }
+
+.content-index-sync-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin: 12px 0;
+}
+
+.content-index-sync-task {
+  border: 1px solid var(--background-modifier-border);
+  border-radius: 6px;
+  padding: 10px;
+  margin: 8px 0;
+  background: var(--background-primary);
+}
+
+.content-index-sync-task-title {
+  font-weight: 600;
+  margin-bottom: 6px;
+}
+
+.content-index-sync-task-path,
+.content-index-sync-task-hint {
+  color: var(--text-muted);
+  font-size: var(--font-ui-small);
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+
+.content-index-sync-task-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 8px;
+}
