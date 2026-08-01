@@ -1275,7 +1275,7 @@ def task_reason(record: FileRecord) -> str:
 
 def task_action_hint(record: FileRecord) -> str:
     if record.summary_status == "todo":
-        return "阅读源笔记，然后在 owner_index 中把 INDEX_TODO 替换为真实摘要。"
+        return "阅读源笔记，然后在对应内容索引中把 INDEX_TODO 替换为真实摘要。"
     if record.summary_status == "review":
         return "复核旧摘要是否仍准确；准确则删除 INDEX_REVIEW 前缀，不准确则重写摘要。"
     if record.summary_status == "missing":

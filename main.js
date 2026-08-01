@@ -315,7 +315,7 @@ module.exports = class ContentIndexSyncPlugin extends Plugin {
       new Notice(`找不到文件：${relPath}`, 7000);
       return;
     }
-    const leaf = split ? this.app.workspace.getLeaf("split", "vertical") : this.app.workspace.getLeaf(false);
+    const leaf = split ? this.app.workspace.getLeaf("split") : this.app.workspace.getLeaf(false);
     await leaf.openFile(file);
   }
 
