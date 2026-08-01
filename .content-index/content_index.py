@@ -196,6 +196,7 @@ class Plan:
     indexes: dict[str, dict[str, Any]]
     parsed_note_entries: dict[str, list[IndexEntry]]
     parsed_child_entries: dict[str, list[IndexEntry]]
+    actual_index_paths: set[str]
     index_paths: set[str]
     new_files: set[str]
     changed_files: set[str]
@@ -436,10 +437,13 @@ def strip_link_wrapper(link: str) -> str:
 
 
 def resolve_markdown_link(index_rel: str, link: str) -> str | None:
-    link = strip_link_wrapper(link)
-    if not link or "://" in link or link.startswith("#"):
+    raw_link = link.strip()
+    angle_wrapped = raw_link.startswith("<") and raw_link.endswith(">")
+    link = strip_link_wrapper(raw_link)
+    if not link or "://" in link or (link.startswith("#") and not angle_wrapped):
         return None
-    link = link.split("#", 1)[0]
+    if not angle_wrapped:
+        link = link.split("#", 1)[0]
     link = urllib.parse.unquote(link)
     link = link.replace("\\", "/")
     base = parent_rel(index_rel)
@@ -567,8 +571,9 @@ def build_plan(
     old_state = load_state(state_path)
     old_files: dict[str, Any] = old_state.get("files", {})
     current_files = collect_current_files(root, old_state, scope_rel, include_gitignored)
-    index_paths = collect_index_paths(root, scope_rel, include_gitignored)
-    parsed_note_entries, parsed_child_entries = parse_all_index_entries(root, index_paths)
+    actual_index_paths = collect_index_paths(root, scope_rel, include_gitignored)
+    index_paths = set(actual_index_paths)
+    parsed_note_entries, parsed_child_entries = parse_all_index_entries(root, actual_index_paths)
 
     if old_files:
         scoped_old = {rel for rel in old_files if is_under_scope(rel, scope_rel)}
@@ -686,6 +691,7 @@ def build_plan(
         indexes=indexes,
         parsed_note_entries=parsed_note_entries,
         parsed_child_entries=parsed_child_entries,
+        actual_index_paths=actual_index_paths,
         index_paths=index_paths,
         new_files=new_files,
         changed_files=changed_files,
@@ -773,6 +779,12 @@ def build_index_updates(
         exists = path.exists()
         children = [child for child in index_meta.get("children", [])]
         notes = files_by_index.get(index_rel, [])
+        child_dirs = [dir_rel_for_index(child) for child in children]
+        descendant_note_targets = {
+            record.rel
+            for record in files.values()
+            if any(is_under_scope(record.rel, child_dir) for child_dir in child_dirs)
+        }
 
         if not exists:
             text = render_new_index(index_rel)
@@ -795,6 +807,13 @@ def build_index_updates(
             elif desired_text.strip():
                 warnings.append(f"{index_rel}: missing managed block '{block_name}'")
 
+        text = remove_unmanaged_duplicate_entries(
+            text,
+            index_rel,
+            note_targets={record.rel for record in notes} | descendant_note_targets,
+            child_targets=set(children),
+        )
+
         if text != original_text:
             updates[index_rel] = text
     return updates, creates, warnings
@@ -809,7 +828,7 @@ def replace_block(text: str, name: str, body: str) -> str:
     end = re.escape(END_TEMPLATE.format(name=name))
     pattern = re.compile(begin + r".*?" + end, re.DOTALL)
     replacement = managed_block(name, body)
-    return pattern.sub(replacement, text, count=1)
+    return pattern.sub(lambda _match: replacement, text, count=1)
 
 
 def managed_block(name: str, body: str) -> str:
@@ -825,6 +844,51 @@ def append_managed_section(text: str, name: str, body: str) -> str:
     section_title = "子文件夹" if name == "children" else "笔记"
     text = text.rstrip()
     return f"{text}\n\n## {section_title}\n\n{managed_block(name, body)}\n"
+
+
+def remove_unmanaged_duplicate_entries(
+    text: str,
+    index_rel: str,
+    *,
+    note_targets: set[str],
+    child_targets: set[str],
+) -> str:
+    lines = text.splitlines()
+    output: list[str] = []
+    inside_managed = False
+    changed = False
+
+    for line in lines:
+        if "<!-- INDEX:BEGIN " in line:
+            inside_managed = True
+            output.append(line)
+            continue
+        if "<!-- INDEX:END " in line:
+            inside_managed = False
+            output.append(line)
+            continue
+        if not inside_managed:
+            entry = ENTRY_RE.match(line) or BULLET_RE.match(line)
+            if entry:
+                target = resolve_markdown_link(index_rel, entry.group("link"))
+                if target in note_targets or target in child_targets:
+                    changed = True
+                    continue
+        output.append(line)
+
+    if not changed:
+        return text
+    collapsed: list[str] = []
+    blank_count = 0
+    for line in output:
+        if line.strip():
+            blank_count = 0
+            collapsed.append(line)
+        else:
+            blank_count += 1
+            if blank_count <= 2:
+                collapsed.append(line)
+    return "\n".join(collapsed) + ("\n" if text.endswith("\n") else "")
 
 
 def render_new_index(index_rel: str) -> str:
@@ -879,7 +943,7 @@ def escape_title(title: str) -> str:
 
 
 def format_link(link: str) -> str:
-    if any(char in link for char in " ()"):
+    if any(char in link for char in " ()#"):
         return f"<{link}>"
     return link
 
@@ -960,6 +1024,7 @@ def find_largest_entry_range(lines: list[str], *, child: bool) -> tuple[int, int
     matcher = BULLET_RE if child else ENTRY_RE
     ranges: list[tuple[int, int]] = []
     start: int | None = None
+    last_match_end: int | None = None
     for idx, line in enumerate(lines):
         match = matcher.match(line)
         if match:
@@ -974,12 +1039,16 @@ def find_largest_entry_range(lines: list[str], *, child: bool) -> tuple[int, int
         if match:
             if start is None:
                 start = idx
+            last_match_end = idx + 1
+        elif start is not None and not line.strip():
+            continue
         else:
             if start is not None:
-                ranges.append((start, idx))
+                ranges.append((start, last_match_end or idx))
                 start = None
+                last_match_end = None
     if start is not None:
-        ranges.append((start, len(lines)))
+        ranges.append((start, last_match_end or len(lines)))
     if not ranges:
         return None
     return max(ranges, key=lambda item: item[1] - item[0])
@@ -1007,7 +1076,8 @@ def write_plan(plan: Plan) -> None:
 def summarize_plan(plan: Plan) -> dict[str, int]:
     statuses: dict[str, int] = {
         "source_notes": sum(1 for record in plan.files.values() if record.file_status == "present"),
-        "known_indexes": len(plan.index_paths),
+        "existing_indexes": len(plan.actual_index_paths),
+        "planned_indexes": len(plan.index_paths),
         "new": len(plan.new_files),
         "changed": len(plan.changed_files),
         "missing": len(plan.missing_files),
@@ -1064,15 +1134,20 @@ def validate(
     index_paths = collect_index_paths(root, scope_rel, include_gitignored)
     note_entries, child_entries = parse_all_index_entries(root, index_paths)
     current_paths = set(current_files)
+    planned_index_paths = set(build_index_state(current_files).keys())
 
     coverage_missing = sorted(rel for rel in current_paths if rel not in note_entries)
     duplicate_coverage = sorted(rel for rel in current_paths if len(note_entries.get(rel, [])) > 1)
-    broken_note_links = sorted(rel for rel in note_entries if rel not in current_paths)
+    broken_note_links = sorted(
+        rel for rel in note_entries if rel not in current_paths and not rel_to_path(root, rel).exists()
+    )
     broken_child_links = sorted(
         rel for rel in child_entries if not rel_to_path(root, rel).exists()
     )
     marker_missing = []
     for index_rel in sorted(index_paths):
+        if index_rel not in planned_index_paths:
+            continue
         text = rel_to_path(root, index_rel).read_text(encoding="utf-8", errors="replace")
         missing = [name for name in ("children", "notes") if not has_block(text, name)]
         if missing:
