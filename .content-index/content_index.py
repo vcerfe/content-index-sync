@@ -1,0 +1,1336 @@
+#!/usr/bin/env python3
+"""Incremental maintenance tool for Obsidian content indexes."""
+
+from __future__ import annotations
+
+import argparse
+import dataclasses
+import datetime as dt
+import fnmatch
+import hashlib
+import json
+import os
+import posixpath
+import re
+import shutil
+import stat
+import sys
+import tempfile
+import urllib.parse
+from pathlib import Path, PurePosixPath
+from typing import Any, Iterable
+
+
+INDEX_FILENAME = "内容索引.md"
+STATE_REL = ".content-index/runtime/state.json"
+TODO_REL = ".content-index/runtime/TODO.md"
+
+BEGIN_TEMPLATE = "<!-- INDEX:BEGIN {name} -->"
+END_TEMPLATE = "<!-- INDEX:END {name} -->"
+
+TODO_MARKER = "INDEX_TODO"
+REVIEW_MARKER = "INDEX_REVIEW"
+MISSING_MARKER = "INDEX_MISSING"
+MOVED_MARKER = "INDEX_MOVED?"
+PRIVATE_MARKER = "INDEX_PRIVATE"
+KNOWN_MARKERS = (
+    TODO_MARKER,
+    REVIEW_MARKER,
+    MISSING_MARKER,
+    MOVED_MARKER,
+    PRIVATE_MARKER,
+)
+
+TECH_DIR_NAMES = {
+    ".git",
+    ".obsidian",
+    ".trash",
+    ".venv",
+    "venv",
+    "node_modules",
+    "__pycache__",
+    ".mypy_cache",
+    ".pytest_cache",
+    ".ruff_cache",
+    ".cache",
+    "dist",
+    "build",
+    "target",
+}
+
+NON_CONTENT_ROOTS = {
+    "Private",
+    "Assets",
+    "Images",
+    "Templates",
+    "tests",
+}
+
+ENTRY_RE = re.compile(
+    r"^(?P<indent>\s*)(?P<num>\d+)\.\s+"
+    r"\[(?P<title>.*?)\]\((?P<link>.*?)\)\s*[：:]\s*(?P<summary>.*)$"
+)
+BULLET_RE = re.compile(
+    r"^(?P<indent>\s*)[-*+]\s+"
+    r"\[(?P<title>.*?)\]\((?P<link>.*?)\)\s*[：:]\s*(?P<summary>.*)$"
+)
+
+
+@dataclasses.dataclass
+class IgnorePattern:
+    pattern: str
+    negated: bool
+    anchored: bool
+    dir_only: bool
+
+
+class GitignoreMatcher:
+    def __init__(self, patterns: list[IgnorePattern]) -> None:
+        self.patterns = patterns
+
+    @classmethod
+    def from_file(cls, path: Path) -> "GitignoreMatcher":
+        patterns: list[IgnorePattern] = []
+        if not path.exists():
+            return cls(patterns)
+        for raw_line in path.read_text(encoding="utf-8", errors="replace").splitlines():
+            line = raw_line.strip()
+            if not line or line.startswith("#"):
+                continue
+            negated = line.startswith("!")
+            if negated:
+                line = line[1:]
+            anchored = line.startswith("/")
+            if anchored:
+                line = line[1:]
+            dir_only = line.endswith("/")
+            if dir_only:
+                line = line[:-1]
+            if line:
+                patterns.append(
+                    IgnorePattern(
+                        pattern=line.replace("\\", "/"),
+                        negated=negated,
+                        anchored=anchored,
+                        dir_only=dir_only,
+                    )
+                )
+        return cls(patterns)
+
+    def is_ignored(self, rel: str, is_dir: bool = False) -> bool:
+        rel = normalize_rel_string(rel)
+        ignored = False
+        for pat in self.patterns:
+            if pat.dir_only and not is_dir and not rel.startswith(pat.pattern.rstrip("/") + "/"):
+                continue
+            if self._matches(pat, rel, is_dir):
+                ignored = not pat.negated
+        return ignored
+
+    def _matches(self, pat: IgnorePattern, rel: str, is_dir: bool) -> bool:
+        pattern = pat.pattern
+        if not pattern:
+            return False
+
+        if "/" not in pattern:
+            parts = rel.split("/")
+            if any(fnmatch.fnmatchcase(part, pattern) for part in parts):
+                return True
+            return False
+
+        if pat.anchored:
+            return self._path_matches(pattern, rel, is_dir)
+
+        if self._path_matches(pattern, rel, is_dir):
+            return True
+        suffix = "/" + rel
+        return fnmatch.fnmatchcase(suffix, "*/" + pattern) or suffix.startswith("*/" + pattern + "/")
+
+    def _path_matches(self, pattern: str, rel: str, is_dir: bool) -> bool:
+        if fnmatch.fnmatchcase(rel, pattern):
+            return True
+        if rel == pattern:
+            return True
+        if rel.startswith(pattern.rstrip("/") + "/"):
+            return True
+        if is_dir and fnmatch.fnmatchcase(rel + "/", pattern.rstrip("/") + "/"):
+            return True
+        return False
+
+
+@dataclasses.dataclass
+class FileRecord:
+    rel: str
+    hash: str
+    size: int
+    mtime_ns: int
+    owner_index: str
+    file_status: str = "present"
+    summary_status: str = "todo"
+    summary: str = TODO_MARKER
+    title: str | None = None
+    previous_path: str | None = None
+    last_seen: str | None = None
+
+    def to_json(self) -> dict[str, Any]:
+        data = dataclasses.asdict(self)
+        return {k: v for k, v in data.items() if v is not None}
+
+
+@dataclasses.dataclass
+class IndexEntry:
+    index_rel: str
+    target_rel: str
+    title: str
+    summary: str
+    kind: str
+    line_no: int
+
+
+@dataclasses.dataclass
+class Plan:
+    root: Path
+    state_path: Path
+    old_state: dict[str, Any]
+    files: dict[str, FileRecord]
+    indexes: dict[str, dict[str, Any]]
+    parsed_note_entries: dict[str, list[IndexEntry]]
+    parsed_child_entries: dict[str, list[IndexEntry]]
+    index_paths: set[str]
+    new_files: set[str]
+    changed_files: set[str]
+    missing_files: set[str]
+    moved_files: dict[str, str]
+    index_text_updates: dict[str, str]
+    index_creates: set[str]
+    warnings: list[str]
+
+
+def now_iso() -> str:
+    return dt.datetime.now().astimezone().isoformat(timespec="seconds")
+
+
+def today_iso() -> str:
+    return dt.date.today().isoformat()
+
+
+def normalize_rel_string(rel: str) -> str:
+    rel = rel.replace("\\", "/")
+    rel = posixpath.normpath(rel)
+    return "" if rel == "." else rel
+
+
+def rel_to_path(root: Path, rel: str) -> Path:
+    target = (root / Path(rel.replace("/", os.sep))).resolve(strict=False)
+    root_resolved = root.resolve(strict=False)
+    try:
+        target.relative_to(root_resolved)
+    except ValueError as exc:
+        raise ValueError(f"path escapes vault root: {rel}") from exc
+    return target
+
+
+def path_to_rel(root: Path, path: Path) -> str:
+    return path.resolve(strict=False).relative_to(root.resolve(strict=False)).as_posix()
+
+
+def parent_rel(rel: str) -> str:
+    parent = PurePosixPath(rel).parent
+    return "" if str(parent) == "." else str(parent)
+
+
+def index_rel_for_dir(dir_rel: str) -> str:
+    return INDEX_FILENAME if not dir_rel else f"{dir_rel}/{INDEX_FILENAME}"
+
+
+def dir_rel_for_index(index_rel: str) -> str:
+    return parent_rel(index_rel)
+
+
+def owner_index_for_note(note_rel: str) -> str:
+    return index_rel_for_dir(parent_rel(note_rel))
+
+
+def is_reparse_or_symlink(path: Path) -> bool:
+    try:
+        st = path.stat(follow_symlinks=False)
+    except OSError:
+        return True
+    if path.is_symlink():
+        return True
+    attrs = getattr(st, "st_file_attributes", 0)
+    return bool(attrs & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0))
+
+
+def is_under_scope(rel: str, scope_rel: str) -> bool:
+    rel = normalize_rel_string(rel)
+    scope_rel = normalize_rel_string(scope_rel)
+    if not scope_rel:
+        return True
+    return rel == scope_rel or rel.startswith(scope_rel.rstrip("/") + "/")
+
+
+def should_skip_parts(parts: tuple[str, ...]) -> bool:
+    if not parts:
+        return False
+    if parts[0] in NON_CONTENT_ROOTS:
+        return True
+    return any(part in TECH_DIR_NAMES for part in parts)
+
+
+def find_vault_root(start: Path) -> Path:
+    current = start.resolve(strict=False)
+    for candidate in (current, *current.parents):
+        if (candidate / ".git").exists():
+            return candidate
+    return current
+
+
+def load_state(path: Path) -> dict[str, Any]:
+    if not path.exists():
+        return {"version": 1, "files": {}, "indexes": {}}
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
+def write_json_atomic(path: Path, data: dict[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    text = json.dumps(data, ensure_ascii=False, indent=2, sort_keys=True) + "\n"
+    write_text_atomic(path, text)
+
+
+def write_text_atomic(path: Path, text: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=path.name + ".", suffix=".tmp", dir=str(path.parent))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as handle:
+            handle.write(text)
+        os.replace(tmp_name, path)
+    except BaseException:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+
+
+def sha256_file(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def iter_markdown_files(
+    root: Path,
+    scope_rel: str = "",
+    *,
+    include_indexes: bool = False,
+    include_gitignored: bool = False,
+    gitignore: GitignoreMatcher | None = None,
+) -> Iterable[Path]:
+    start = rel_to_path(root, scope_rel) if scope_rel else root
+    if not start.exists():
+        return
+    stack = [start]
+    root_resolved = root.resolve(strict=False)
+    while stack:
+        directory = stack.pop()
+        try:
+            entries = sorted(os.scandir(directory), key=lambda item: item.name.lower())
+        except OSError:
+            continue
+        for entry in entries:
+            path = Path(entry.path)
+            try:
+                rel = path.resolve(strict=False).relative_to(root_resolved).as_posix()
+            except ValueError:
+                continue
+            parts = tuple(PurePosixPath(rel).parts)
+            if entry.is_dir(follow_symlinks=False):
+                if is_reparse_or_symlink(path):
+                    continue
+                if should_skip_parts(parts):
+                    continue
+                if rel and (path / ".git").exists():
+                    continue
+                if gitignore and not include_gitignored and gitignore.is_ignored(rel, is_dir=True):
+                    continue
+                stack.append(path)
+                continue
+            if not entry.is_file(follow_symlinks=False):
+                continue
+            if path.suffix.lower() != ".md":
+                continue
+            if should_skip_parts(parts[:-1]):
+                continue
+            if not include_indexes and path.name == INDEX_FILENAME:
+                continue
+            if gitignore and not include_gitignored and gitignore.is_ignored(rel, is_dir=False):
+                continue
+            yield path
+
+
+def collect_current_files(
+    root: Path,
+    old_state: dict[str, Any],
+    scope_rel: str,
+    include_gitignored: bool,
+) -> dict[str, FileRecord]:
+    gitignore = GitignoreMatcher.from_file(root / ".gitignore")
+    old_files = old_state.get("files", {})
+    records: dict[str, FileRecord] = {}
+    for path in iter_markdown_files(
+        root,
+        scope_rel,
+        include_indexes=False,
+        include_gitignored=include_gitignored,
+        gitignore=gitignore,
+    ):
+        rel = path_to_rel(root, path)
+        st = path.stat()
+        old = old_files.get(rel, {})
+        if (
+            old.get("size") == st.st_size
+            and old.get("mtime_ns") == st.st_mtime_ns
+            and old.get("hash")
+        ):
+            digest = old["hash"]
+        else:
+            digest = sha256_file(path)
+        records[rel] = FileRecord(
+            rel=rel,
+            hash=digest,
+            size=st.st_size,
+            mtime_ns=st.st_mtime_ns,
+            owner_index=owner_index_for_note(rel),
+            last_seen=today_iso(),
+        )
+    return records
+
+
+def collect_index_paths(
+    root: Path,
+    scope_rel: str,
+    include_gitignored: bool,
+) -> set[str]:
+    gitignore = GitignoreMatcher.from_file(root / ".gitignore")
+    paths = set()
+    for path in iter_markdown_files(
+        root,
+        scope_rel,
+        include_indexes=True,
+        include_gitignored=include_gitignored,
+        gitignore=gitignore,
+    ):
+        if path.name == INDEX_FILENAME:
+            paths.add(path_to_rel(root, path))
+    return paths
+
+
+def strip_link_wrapper(link: str) -> str:
+    link = link.strip()
+    if link.startswith("<") and link.endswith(">"):
+        link = link[1:-1]
+    return link
+
+
+def resolve_markdown_link(index_rel: str, link: str) -> str | None:
+    link = strip_link_wrapper(link)
+    if not link or "://" in link or link.startswith("#"):
+        return None
+    link = link.split("#", 1)[0]
+    link = urllib.parse.unquote(link)
+    link = link.replace("\\", "/")
+    base = parent_rel(index_rel)
+    joined = posixpath.normpath(posixpath.join(base or ".", link))
+    if joined == "." or joined.startswith("../"):
+        return None
+    return normalize_rel_string(joined)
+
+
+def parse_index_entries(root: Path, index_rel: str) -> tuple[list[IndexEntry], list[IndexEntry]]:
+    path = rel_to_path(root, index_rel)
+    if not path.exists():
+        return [], []
+    text = path.read_text(encoding="utf-8", errors="replace")
+    note_entries: list[IndexEntry] = []
+    child_entries: list[IndexEntry] = []
+    for line_no, line in enumerate(text.splitlines(), start=1):
+        match = ENTRY_RE.match(line)
+        kind = "note"
+        if not match:
+            match = BULLET_RE.match(line)
+            kind = "child"
+        if not match:
+            continue
+        target_rel = resolve_markdown_link(index_rel, match.group("link"))
+        if target_rel is None:
+            continue
+        if PurePosixPath(target_rel).name == INDEX_FILENAME:
+            kind = "child"
+        entry = IndexEntry(
+            index_rel=index_rel,
+            target_rel=target_rel,
+            title=match.group("title").replace(r"\]", "]").replace(r"\[", "["),
+            summary=match.group("summary").strip(),
+            kind=kind,
+            line_no=line_no,
+        )
+        if kind == "child":
+            child_entries.append(entry)
+        else:
+            note_entries.append(entry)
+    return note_entries, child_entries
+
+
+def parse_all_index_entries(
+    root: Path,
+    index_paths: Iterable[str],
+) -> tuple[dict[str, list[IndexEntry]], dict[str, list[IndexEntry]]]:
+    note_entries: dict[str, list[IndexEntry]] = {}
+    child_entries: dict[str, list[IndexEntry]] = {}
+    for index_rel in sorted(index_paths):
+        notes, children = parse_index_entries(root, index_rel)
+        for entry in notes:
+            note_entries.setdefault(entry.target_rel, []).append(entry)
+        for entry in children:
+            child_entries.setdefault(entry.target_rel, []).append(entry)
+    return note_entries, child_entries
+
+
+def summary_status(summary: str) -> str:
+    for marker in KNOWN_MARKERS:
+        if marker in summary:
+            return {
+                TODO_MARKER: "todo",
+                REVIEW_MARKER: "review",
+                MISSING_MARKER: "missing",
+                MOVED_MARKER: "moved",
+                PRIVATE_MARKER: "private",
+            }[marker]
+    return "done" if summary.strip() else "todo"
+
+
+def add_marker(marker: str, summary: str | None) -> str:
+    summary = (summary or "").strip()
+    for existing in KNOWN_MARKERS:
+        if summary == existing:
+            summary = ""
+            break
+        if summary.startswith(existing + "：") or summary.startswith(existing + ":"):
+            summary = summary.split("：", 1)[-1] if "：" in summary else summary.split(":", 1)[-1]
+            summary = summary.strip()
+            break
+    if not summary:
+        return marker
+    return f"{marker}：{summary}"
+
+
+def first_entry(entries: dict[str, list[IndexEntry]], rel: str) -> IndexEntry | None:
+    values = entries.get(rel)
+    return values[0] if values else None
+
+
+def detect_unique_moves(
+    old_files: dict[str, Any],
+    current_files: dict[str, FileRecord],
+    missing: set[str],
+    new: set[str],
+) -> dict[str, str]:
+    by_hash_missing: dict[str, list[str]] = {}
+    by_hash_new: dict[str, list[str]] = {}
+    for rel in missing:
+        digest = old_files.get(rel, {}).get("hash")
+        if digest:
+            by_hash_missing.setdefault(digest, []).append(rel)
+    for rel in new:
+        digest = current_files[rel].hash
+        by_hash_new.setdefault(digest, []).append(rel)
+    moves: dict[str, str] = {}
+    for digest, old_paths in by_hash_missing.items():
+        new_paths = by_hash_new.get(digest, [])
+        if len(old_paths) == 1 and len(new_paths) == 1:
+            moves[old_paths[0]] = new_paths[0]
+    return moves
+
+
+def build_plan(
+    root: Path,
+    state_path: Path,
+    scope_rel: str = "",
+    *,
+    include_gitignored: bool = False,
+    migrate: bool = False,
+    create_indexes: bool = True,
+) -> Plan:
+    old_state = load_state(state_path)
+    old_files: dict[str, Any] = old_state.get("files", {})
+    current_files = collect_current_files(root, old_state, scope_rel, include_gitignored)
+    index_paths = collect_index_paths(root, scope_rel, include_gitignored)
+    parsed_note_entries, parsed_child_entries = parse_all_index_entries(root, index_paths)
+
+    if old_files:
+        scoped_old = {rel for rel in old_files if is_under_scope(rel, scope_rel)}
+        current_paths = set(current_files)
+        new_files = current_paths - set(old_files)
+        missing_files = scoped_old - current_paths
+        changed_files = {
+            rel
+            for rel in current_paths & set(old_files)
+            if old_files[rel].get("hash") != current_files[rel].hash
+        }
+    else:
+        current_paths = set(current_files)
+        indexed_current = set(parsed_note_entries) & current_paths
+        new_files = current_paths - indexed_current
+        missing_files = set()
+        changed_files = set()
+
+    moved_files = detect_unique_moves(old_files, current_files, missing_files, new_files)
+    for old_rel, new_rel in moved_files.items():
+        missing_files.discard(old_rel)
+        new_files.discard(new_rel)
+
+    files: dict[str, FileRecord] = {}
+    today = today_iso()
+    for rel, current in current_files.items():
+        old_rel = next((old for old, new in moved_files.items() if new == rel), None)
+        old = old_files.get(old_rel or rel, {})
+        existing = first_entry(parsed_note_entries, rel)
+        old_existing = first_entry(parsed_note_entries, old_rel) if old_rel else None
+        summary = (
+            existing.summary
+            if existing
+            else old_existing.summary
+            if old_existing
+            else old.get("summary")
+            or TODO_MARKER
+        )
+        title = existing.title if existing else old_existing.title if old_existing else None
+        status = summary_status(summary)
+        if rel in new_files:
+            status = "todo"
+            summary = TODO_MARKER
+        elif old_rel:
+            status = old.get("summary_status", status)
+        elif rel in changed_files:
+            status = status if status in {"todo", "review"} else "review"
+        elif existing:
+            status = summary_status(existing.summary)
+        elif old.get("summary_status"):
+            status = old["summary_status"]
+
+        if status == "todo":
+            summary = TODO_MARKER if summary_status(summary) != "done" else summary
+            if summary_status(summary) == "done":
+                status = "done"
+        elif status == "review":
+            summary = add_marker(REVIEW_MARKER, summary)
+        elif status == "missing":
+            summary = add_marker(MISSING_MARKER, summary)
+        elif status == "moved":
+            summary = add_marker(MOVED_MARKER, summary)
+
+        files[rel] = FileRecord(
+            rel=rel,
+            hash=current.hash,
+            size=current.size,
+            mtime_ns=current.mtime_ns,
+            owner_index=owner_index_for_note(rel),
+            file_status="present",
+            summary_status=status,
+            summary=summary,
+            title=title,
+            previous_path=old_rel,
+            last_seen=today,
+        )
+
+    for rel in sorted(missing_files):
+        old = old_files.get(rel, {})
+        existing = first_entry(parsed_note_entries, rel)
+        summary = existing.summary if existing else old.get("summary") or TODO_MARKER
+        title = existing.title if existing else old.get("title")
+        files[rel] = FileRecord(
+            rel=rel,
+            hash=old.get("hash", ""),
+            size=int(old.get("size", 0) or 0),
+            mtime_ns=int(old.get("mtime_ns", 0) or 0),
+            owner_index=old.get("owner_index") or owner_index_for_note(rel),
+            file_status="missing",
+            summary_status="missing",
+            summary=add_marker(MISSING_MARKER, summary),
+            title=title,
+            last_seen=old.get("last_seen"),
+        )
+
+    indexes = build_index_state(files)
+    if create_indexes:
+        index_paths |= set(indexes)
+    index_text_updates, index_creates, warnings = build_index_updates(
+        root,
+        files,
+        indexes,
+        index_paths,
+        parsed_note_entries,
+        parsed_child_entries,
+        migrate=migrate,
+        create_indexes=create_indexes,
+    )
+
+    return Plan(
+        root=root,
+        state_path=state_path,
+        old_state=old_state,
+        files=files,
+        indexes=indexes,
+        parsed_note_entries=parsed_note_entries,
+        parsed_child_entries=parsed_child_entries,
+        index_paths=index_paths,
+        new_files=new_files,
+        changed_files=changed_files,
+        missing_files=missing_files,
+        moved_files=moved_files,
+        index_text_updates=index_text_updates,
+        index_creates=index_creates,
+        warnings=warnings,
+    )
+
+
+def build_index_state(files: dict[str, FileRecord]) -> dict[str, dict[str, Any]]:
+    present_dirs = {parent_rel(rel) for rel, record in files.items() if record.file_status == "present"}
+    content_dirs = set(present_dirs)
+    for dir_rel in list(present_dirs):
+        current = dir_rel
+        while current:
+            current = parent_rel(current)
+            content_dirs.add(current)
+    content_dirs.add("")
+
+    children_by_dir: dict[str, set[str]] = {dir_rel: set() for dir_rel in content_dirs}
+    for dir_rel in content_dirs:
+        if not dir_rel:
+            continue
+        parent = parent_rel(dir_rel)
+        children_by_dir.setdefault(parent, set()).add(dir_rel)
+
+    direct_notes_by_dir: dict[str, int] = {}
+    for record in files.values():
+        if record.file_status == "missing":
+            continue
+        direct_notes_by_dir[parent_rel(record.rel)] = direct_notes_by_dir.get(parent_rel(record.rel), 0) + 1
+
+    indexes: dict[str, dict[str, Any]] = {}
+    for dir_rel in sorted(content_dirs):
+        index_rel = index_rel_for_dir(dir_rel)
+        children = sorted(children_by_dir.get(dir_rel, set()))
+        owner_kind = "parent" if children else "leaf"
+        indexes[index_rel] = {
+            "scope": dir_rel,
+            "owner_kind": owner_kind,
+            "managed_blocks": ["children", "notes"],
+            "direct_note_count": direct_notes_by_dir.get(dir_rel, 0),
+            "child_count": len(children),
+            "children": [index_rel_for_dir(child) for child in children],
+        }
+    for record in files.values():
+        indexes.setdefault(
+            record.owner_index,
+            {
+                "scope": dir_rel_for_index(record.owner_index),
+                "owner_kind": "leaf",
+                "managed_blocks": ["children", "notes"],
+                "direct_note_count": 0,
+                "child_count": 0,
+                "children": [],
+            },
+        )
+    return indexes
+
+
+def build_index_updates(
+    root: Path,
+    files: dict[str, FileRecord],
+    indexes: dict[str, dict[str, Any]],
+    index_paths: set[str],
+    parsed_note_entries: dict[str, list[IndexEntry]],
+    parsed_child_entries: dict[str, list[IndexEntry]],
+    *,
+    migrate: bool,
+    create_indexes: bool,
+) -> tuple[dict[str, str], set[str], list[str]]:
+    files_by_index: dict[str, list[FileRecord]] = {}
+    for record in files.values():
+        files_by_index.setdefault(record.owner_index, []).append(record)
+
+    updates: dict[str, str] = {}
+    creates: set[str] = set()
+    warnings: list[str] = []
+    for index_rel, index_meta in sorted(indexes.items()):
+        if not create_indexes and index_rel not in index_paths:
+            continue
+        path = rel_to_path(root, index_rel)
+        exists = path.exists()
+        children = [child for child in index_meta.get("children", [])]
+        notes = files_by_index.get(index_rel, [])
+
+        if not exists:
+            text = render_new_index(index_rel)
+            creates.add(index_rel)
+        else:
+            text = path.read_text(encoding="utf-8", errors="replace")
+
+        original_text = text
+        if migrate:
+            text = migrate_index_text(text)
+
+        for block_name, desired_text in (
+            ("children", render_children_block(index_rel, children, parsed_child_entries)),
+            ("notes", render_notes_block(index_rel, notes, parsed_note_entries)),
+        ):
+            if has_block(text, block_name):
+                text = replace_block(text, block_name, desired_text)
+            elif not exists or migrate:
+                text = append_managed_section(text, block_name, desired_text)
+            elif desired_text.strip():
+                warnings.append(f"{index_rel}: missing managed block '{block_name}'")
+
+        if text != original_text:
+            updates[index_rel] = text
+    return updates, creates, warnings
+
+
+def has_block(text: str, name: str) -> bool:
+    return BEGIN_TEMPLATE.format(name=name) in text and END_TEMPLATE.format(name=name) in text
+
+
+def replace_block(text: str, name: str, body: str) -> str:
+    begin = re.escape(BEGIN_TEMPLATE.format(name=name))
+    end = re.escape(END_TEMPLATE.format(name=name))
+    pattern = re.compile(begin + r".*?" + end, re.DOTALL)
+    replacement = managed_block(name, body)
+    return pattern.sub(replacement, text, count=1)
+
+
+def managed_block(name: str, body: str) -> str:
+    begin = BEGIN_TEMPLATE.format(name=name)
+    end = END_TEMPLATE.format(name=name)
+    body = body.rstrip()
+    if body:
+        return f"{begin}\n{body}\n{end}"
+    return f"{begin}\n{end}"
+
+
+def append_managed_section(text: str, name: str, body: str) -> str:
+    section_title = "子文件夹" if name == "children" else "笔记"
+    text = text.rstrip()
+    return f"{text}\n\n## {section_title}\n\n{managed_block(name, body)}\n"
+
+
+def render_new_index(index_rel: str) -> str:
+    dir_rel = dir_rel_for_index(index_rel)
+    title = "仓库内容索引" if not dir_rel else f"{PurePosixPath(dir_rel).name} 内容索引"
+    return (
+        f"# {title}\n\n"
+        f"{TODO_MARKER}\n\n"
+        "## 子文件夹\n\n"
+        f"{managed_block('children', '')}\n\n"
+        "## 笔记\n\n"
+        f"{managed_block('notes', '')}\n"
+    )
+
+
+def render_children_block(
+    index_rel: str,
+    child_index_rels: list[str],
+    parsed_child_entries: dict[str, list[IndexEntry]],
+) -> str:
+    lines = []
+    existing_order = order_from_entries(parsed_child_entries)
+    child_index_rels = sort_targets_with_existing_order(child_index_rels, existing_order)
+    for child_index_rel in child_index_rels:
+        existing = first_entry(parsed_child_entries, child_index_rel)
+        title = existing.title if existing else PurePosixPath(dir_rel_for_index(child_index_rel)).name
+        summary = existing.summary if existing else TODO_MARKER
+        lines.append(f"- [{escape_title(title)}]({format_link(relative_link(index_rel, child_index_rel))})：{summary}")
+    return "\n".join(lines)
+
+
+def render_notes_block(
+    index_rel: str,
+    notes: list[FileRecord],
+    parsed_note_entries: dict[str, list[IndexEntry]],
+) -> str:
+    existing_order = order_from_entries(parsed_note_entries)
+    ordered_notes = sort_records_with_existing_order(notes, existing_order)
+    lines = []
+    for number, record in enumerate(ordered_notes, start=1):
+        existing = first_entry(parsed_note_entries, record.rel)
+        title = record.title or (existing.title if existing else PurePosixPath(record.rel).stem)
+        summary = record.summary
+        lines.append(
+            f"{number}. [{escape_title(title)}]({format_link(relative_link(index_rel, record.rel))})：{summary}"
+        )
+    return "\n".join(lines)
+
+
+def escape_title(title: str) -> str:
+    return title.replace("[", r"\[").replace("]", r"\]")
+
+
+def format_link(link: str) -> str:
+    if any(char in link for char in " ()"):
+        return f"<{link}>"
+    return link
+
+
+def relative_link(index_rel: str, target_rel: str) -> str:
+    base = dir_rel_for_index(index_rel) or "."
+    rel = posixpath.relpath(target_rel, start=base)
+    return rel.replace("\\", "/")
+
+
+def order_from_entries(entries_by_target: dict[str, list[IndexEntry]]) -> dict[str, int]:
+    order: dict[str, int] = {}
+    for entries in entries_by_target.values():
+        for entry in entries:
+            if entry.target_rel not in order:
+                order[entry.target_rel] = entry.line_no
+    return order
+
+
+def sort_targets_with_existing_order(targets: list[str], existing_order: dict[str, int]) -> list[str]:
+    return sorted(targets, key=lambda rel: (0, existing_order[rel]) if rel in existing_order else (1, sort_key(rel)))
+
+
+def sort_records_with_existing_order(records: list[FileRecord], existing_order: dict[str, int]) -> list[FileRecord]:
+    return sorted(records, key=lambda record: (0, existing_order[record.rel]) if record.rel in existing_order else (1, sort_key(record.rel)))
+
+
+def sort_key(rel: str) -> tuple[str, str]:
+    date = parse_date_from_path(rel)
+    if date:
+        return (f"{9999 - date.year:04d}-{12 - date.month:02d}-{31 - date.day:02d}", rel.lower())
+    return ("9999-99-99", rel.lower())
+
+
+def parse_date_from_path(rel: str) -> dt.date | None:
+    stem = PurePosixPath(rel).stem
+    candidates = [
+        re.match(r"^(?P<y>20\d{2})[.\-_](?P<m>\d{1,2})[.\-_](?P<d>\d{1,2})$", stem),
+        re.match(r"^(?P<y>\d{2})-(?P<m>\d{1,2})-(?P<d>\d{1,2})$", stem),
+    ]
+    for match in candidates:
+        if not match:
+            continue
+        year = int(match.group("y"))
+        if year < 100:
+            year += 2000
+        try:
+            return dt.date(year, int(match.group("m")), int(match.group("d")))
+        except ValueError:
+            return None
+    return None
+
+
+def migrate_index_text(text: str) -> str:
+    lines = text.splitlines()
+    insertions: list[tuple[int, str]] = []
+
+    if not has_block(text, "children"):
+        child_range = find_largest_entry_range(lines, child=True)
+        if child_range:
+            start, end = child_range
+            insertions.append((end, END_TEMPLATE.format(name="children")))
+            insertions.append((start, BEGIN_TEMPLATE.format(name="children")))
+
+    if not has_block(text, "notes"):
+        note_range = find_largest_entry_range(lines, child=False)
+        if note_range:
+            start, end = note_range
+            insertions.append((end, END_TEMPLATE.format(name="notes")))
+            insertions.append((start, BEGIN_TEMPLATE.format(name="notes")))
+
+    for index, marker in sorted(insertions, key=lambda item: item[0], reverse=True):
+        lines.insert(index, marker)
+    return "\n".join(lines) + ("\n" if text.endswith("\n") else "")
+
+
+def find_largest_entry_range(lines: list[str], *, child: bool) -> tuple[int, int] | None:
+    matcher = BULLET_RE if child else ENTRY_RE
+    ranges: list[tuple[int, int]] = []
+    start: int | None = None
+    for idx, line in enumerate(lines):
+        match = matcher.match(line)
+        if match:
+            if child:
+                target = match.group("link")
+                if INDEX_FILENAME not in target:
+                    match = None
+            if not child:
+                target = match.group("link")
+                if INDEX_FILENAME in target:
+                    match = None
+        if match:
+            if start is None:
+                start = idx
+        else:
+            if start is not None:
+                ranges.append((start, idx))
+                start = None
+    if start is not None:
+        ranges.append((start, len(lines)))
+    if not ranges:
+        return None
+    return max(ranges, key=lambda item: item[1] - item[0])
+
+
+def state_from_plan(plan: Plan) -> dict[str, Any]:
+    return {
+        "version": 1,
+        "generated_at": now_iso(),
+        "state_path": path_to_rel(plan.root, plan.state_path),
+        "files": {rel: record.to_json() for rel, record in sorted(plan.files.items())},
+        "indexes": {
+            rel: {k: v for k, v in meta.items() if k != "children"}
+            for rel, meta in sorted(plan.indexes.items())
+        },
+    }
+
+
+def write_plan(plan: Plan) -> None:
+    for index_rel, text in sorted(plan.index_text_updates.items()):
+        write_text_atomic(rel_to_path(plan.root, index_rel), text)
+    write_json_atomic(plan.state_path, state_from_plan(plan))
+
+
+def summarize_plan(plan: Plan) -> dict[str, int]:
+    statuses: dict[str, int] = {
+        "source_notes": sum(1 for record in plan.files.values() if record.file_status == "present"),
+        "known_indexes": len(plan.index_paths),
+        "new": len(plan.new_files),
+        "changed": len(plan.changed_files),
+        "missing": len(plan.missing_files),
+        "moved": len(plan.moved_files),
+        "index_updates": len(plan.index_text_updates),
+        "index_creates": len(plan.index_creates),
+        "warnings": len(plan.warnings),
+        "todo": sum(1 for record in plan.files.values() if record.summary_status == "todo"),
+        "review": sum(1 for record in plan.files.values() if record.summary_status == "review"),
+    }
+    return statuses
+
+
+def print_plan_summary(plan: Plan, *, show_paths: bool = False) -> None:
+    summary = summarize_plan(plan)
+    print("content-index")
+    for key, value in summary.items():
+        print(f"{key}: {value}")
+    if show_paths:
+        print_path_group("new files", sorted(plan.new_files))
+        print_path_group("changed files", sorted(plan.changed_files))
+        print_path_group("missing files", sorted(plan.missing_files))
+        if plan.moved_files:
+            print("moved files:")
+            for old, new in sorted(plan.moved_files.items()):
+                print(f"  {old} -> {new}")
+        print_path_group("index updates", sorted(plan.index_text_updates))
+    if plan.warnings:
+        print("warnings:")
+        for warning in plan.warnings[:50]:
+            print(f"  {warning}")
+        if len(plan.warnings) > 50:
+            print(f"  ... {len(plan.warnings) - 50} more")
+
+
+def print_path_group(title: str, paths: list[str]) -> None:
+    if not paths:
+        return
+    print(f"{title}:")
+    for path in paths[:50]:
+        print(f"  {path}")
+    if len(paths) > 50:
+        print(f"  ... {len(paths) - 50} more")
+
+
+def validate(
+    root: Path,
+    scope_rel: str,
+    *,
+    include_gitignored: bool,
+) -> dict[str, Any]:
+    old_state = load_state(root / STATE_REL)
+    current_files = collect_current_files(root, old_state, scope_rel, include_gitignored)
+    index_paths = collect_index_paths(root, scope_rel, include_gitignored)
+    note_entries, child_entries = parse_all_index_entries(root, index_paths)
+    current_paths = set(current_files)
+
+    coverage_missing = sorted(rel for rel in current_paths if rel not in note_entries)
+    duplicate_coverage = sorted(rel for rel in current_paths if len(note_entries.get(rel, [])) > 1)
+    broken_note_links = sorted(rel for rel in note_entries if rel not in current_paths)
+    broken_child_links = sorted(
+        rel for rel in child_entries if not rel_to_path(root, rel).exists()
+    )
+    marker_missing = []
+    for index_rel in sorted(index_paths):
+        text = rel_to_path(root, index_rel).read_text(encoding="utf-8", errors="replace")
+        missing = [name for name in ("children", "notes") if not has_block(text, name)]
+        if missing:
+            marker_missing.append({"index": index_rel, "missing_blocks": missing})
+
+    return {
+        "source_notes": len(current_paths),
+        "indexes": len(index_paths),
+        "coverage_missing": coverage_missing,
+        "duplicate_coverage": duplicate_coverage,
+        "broken_note_links": broken_note_links,
+        "broken_child_links": broken_child_links,
+        "marker_missing": marker_missing,
+    }
+
+
+def print_validation(result: dict[str, Any], *, show_paths: bool = False) -> None:
+    print("content-index validate")
+    print(f"source_notes: {result['source_notes']}")
+    print(f"indexes: {result['indexes']}")
+    for key in (
+        "coverage_missing",
+        "duplicate_coverage",
+        "broken_note_links",
+        "broken_child_links",
+        "marker_missing",
+    ):
+        value = result[key]
+        print(f"{key}: {len(value)}")
+        if show_paths and value:
+            for item in value[:50]:
+                print(f"  {item}")
+            if len(value) > 50:
+                print(f"  ... {len(value) - 50} more")
+
+
+def write_todo_report(root: Path, state_path: Path, todo_path: Path, *, limit: int | None) -> str:
+    state = load_state(state_path)
+    records = [FileRecord(**record) for record in state.get("files", {}).values()]
+    records = [
+        record
+        for record in records
+        if record.summary_status in {"todo", "review", "missing", "moved", "private"}
+        or any(marker in record.summary for marker in KNOWN_MARKERS)
+    ]
+    records.sort(key=lambda record: (record.summary_status, record.owner_index, record.rel))
+    if limit is not None:
+        records = records[:limit]
+
+    groups: dict[str, list[FileRecord]] = {}
+    for record in records:
+        groups.setdefault(record.summary_status, []).append(record)
+
+    lines = [
+        "# 内容索引待整理清单",
+        "",
+        f"生成时间：{now_iso()}",
+        "",
+    ]
+    if not records:
+        lines.append("当前没有待整理条目。")
+    for status, title in (
+        ("todo", "新增待整理"),
+        ("review", "内容变更待复核"),
+        ("missing", "源文件缺失待确认"),
+        ("moved", "疑似移动待确认"),
+        ("private", "私密占位"),
+    ):
+        items = groups.get(status, [])
+        if not items:
+            continue
+        lines.extend([f"## {title}", ""])
+        for record in items:
+            lines.append(f"- `{record.owner_index}` -> `{record.rel}`")
+        lines.append("")
+
+    text = "\n".join(lines).rstrip() + "\n"
+    write_text_atomic(todo_path, text)
+    return path_to_rel(root, todo_path)
+
+
+def run_migrate(root: Path, scope_rel: str, *, include_gitignored: bool, write: bool) -> int:
+    index_paths = collect_index_paths(root, scope_rel, include_gitignored)
+    changed: dict[str, str] = {}
+    for index_rel in sorted(index_paths):
+        path = rel_to_path(root, index_rel)
+        text = path.read_text(encoding="utf-8", errors="replace")
+        migrated = migrate_index_text(text)
+        if migrated != text:
+            changed[index_rel] = migrated
+    print(f"indexes: {len(index_paths)}")
+    print(f"migrations_needed: {len(changed)}")
+    if write:
+        for index_rel, text in changed.items():
+            write_text_atomic(rel_to_path(root, index_rel), text)
+        print("written: yes")
+    else:
+        print("written: no")
+    return 0
+
+
+def run_self_test() -> None:
+    with tempfile.TemporaryDirectory(prefix="content-index-test-") as tmp:
+        root = Path(tmp)
+        (root / ".git").mkdir()
+        (root / ".gitignore").write_text("/.content-index/runtime/\n", encoding="utf-8")
+        a = root / "A"
+        a.mkdir()
+        (a / "old.md").write_text("first\n", encoding="utf-8")
+        (a / INDEX_FILENAME).write_text(
+            "# A 内容索引\n\n1. [Old](old.md)：old summary\n",
+            encoding="utf-8",
+        )
+
+        state_path = root / STATE_REL
+        plan = build_plan(root, state_path, migrate=True)
+        write_plan(plan)
+        text = (a / INDEX_FILENAME).read_text(encoding="utf-8")
+        assert BEGIN_TEMPLATE.format(name="notes") in text
+        assert "old summary" in text
+
+        (a / "new.md").write_text("new\n", encoding="utf-8")
+        plan = build_plan(root, state_path, migrate=True)
+        write_plan(plan)
+        text = (a / INDEX_FILENAME).read_text(encoding="utf-8")
+        assert "new.md" in text and TODO_MARKER in text
+
+        (a / "old.md").write_text("first changed\n", encoding="utf-8")
+        plan = build_plan(root, state_path, migrate=True)
+        write_plan(plan)
+        text = (a / INDEX_FILENAME).read_text(encoding="utf-8")
+        assert REVIEW_MARKER in text and "old summary" in text
+
+        shutil.move(str(a / "new.md"), str(a / "renamed.md"))
+        plan = build_plan(root, state_path, migrate=True)
+        write_plan(plan)
+        text = (a / INDEX_FILENAME).read_text(encoding="utf-8")
+        assert "renamed.md" in text and "new.md" not in text
+
+        (a / "old.md").unlink()
+        plan = build_plan(root, state_path, migrate=True)
+        write_plan(plan)
+        text = (a / INDEX_FILENAME).read_text(encoding="utf-8")
+        assert MISSING_MARKER in text
+
+        c = root / "B" / "C"
+        c.mkdir(parents=True)
+        (c / "c.md").write_text("c\n", encoding="utf-8")
+        plan = build_plan(root, state_path, migrate=True)
+        write_plan(plan)
+        assert (root / "B" / INDEX_FILENAME).exists()
+        assert (c / INDEX_FILENAME).exists()
+        validation = validate(root, "", include_gitignored=False)
+        assert not validation["duplicate_coverage"]
+    print("self-test: ok")
+
+
+def parse_args(argv: list[str]) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description="Incrementally maintain Obsidian 内容索引.md files.")
+    parser.add_argument("--root", default=".", help="Vault root. Defaults to current directory or nearest Git vault.")
+    parser.add_argument("--state", default=STATE_REL, help="State JSON path, relative to root by default.")
+    parser.add_argument("--scope", default="", help="Optional relative folder scope.")
+    parser.add_argument(
+        "--include-gitignored",
+        action="store_true",
+        help="Include gitignored notes. Use only for local/private maintenance.",
+    )
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    for name in ("scan", "sync"):
+        cmd = sub.add_parser(name)
+        cmd.add_argument("--show-paths", action="store_true")
+        cmd.add_argument("--migrate", action="store_true", help="Add managed blocks to legacy indexes.")
+        cmd.add_argument("--no-create-indexes", action="store_true", help="Do not create missing 内容索引.md files.")
+        if name == "sync":
+            cmd.add_argument("--write", action="store_true", help="Write index and state changes.")
+            cmd.add_argument("--todo-report", action="store_true", help="Write runtime/TODO.md after sync.")
+
+    validate_cmd = sub.add_parser("validate")
+    validate_cmd.add_argument("--show-paths", action="store_true")
+
+    todo_cmd = sub.add_parser("todo")
+    todo_cmd.add_argument("--write", action="store_true")
+    todo_cmd.add_argument("--limit", type=int, default=None)
+
+    migrate_cmd = sub.add_parser("migrate")
+    migrate_cmd.add_argument("--write", action="store_true")
+
+    sub.add_parser("self-test")
+    return parser.parse_args(argv)
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = parse_args(argv or sys.argv[1:])
+    root = find_vault_root(Path(args.root))
+    state_path = rel_to_path(root, args.state) if not Path(args.state).is_absolute() else Path(args.state)
+    scope_rel = normalize_rel_string(args.scope)
+
+    if args.command == "self-test":
+        run_self_test()
+        return 0
+
+    if args.command in {"scan", "sync"}:
+        plan = build_plan(
+            root,
+            state_path,
+            scope_rel,
+            include_gitignored=args.include_gitignored,
+            migrate=args.migrate,
+            create_indexes=not args.no_create_indexes,
+        )
+        print_plan_summary(plan, show_paths=args.show_paths)
+        if args.command == "sync":
+            if args.write:
+                write_plan(plan)
+                print("written: yes")
+                if args.todo_report:
+                    todo_path = rel_to_path(root, TODO_REL)
+                    report_rel = write_todo_report(root, state_path, todo_path, limit=None)
+                    print(f"todo_report: {report_rel}")
+            else:
+                print("written: no")
+        return 0
+
+    if args.command == "validate":
+        result = validate(root, scope_rel, include_gitignored=args.include_gitignored)
+        print_validation(result, show_paths=args.show_paths)
+        failures = (
+            len(result["coverage_missing"])
+            + len(result["duplicate_coverage"])
+            + len(result["broken_note_links"])
+            + len(result["broken_child_links"])
+        )
+        return 1 if failures else 0
+
+    if args.command == "todo":
+        todo_path = rel_to_path(root, TODO_REL)
+        if not args.write:
+            state = load_state(state_path)
+            counts: dict[str, int] = {}
+            for record in state.get("files", {}).values():
+                status = record.get("summary_status", "unknown")
+                if status in {"todo", "review", "missing", "moved", "private"}:
+                    counts[status] = counts.get(status, 0) + 1
+            print("content-index todo")
+            for status in ("todo", "review", "missing", "moved", "private"):
+                print(f"{status}: {counts.get(status, 0)}")
+            print("written: no")
+        else:
+            report_rel = write_todo_report(root, state_path, todo_path, limit=args.limit)
+            print(f"written: {report_rel}")
+        return 0
+
+    if args.command == "migrate":
+        return run_migrate(root, scope_rel, include_gitignored=args.include_gitignored, write=args.write)
+
+    raise AssertionError(args.command)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
