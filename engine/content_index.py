@@ -578,11 +578,12 @@ def build_plan(
     actual_index_paths = collect_index_paths(root, scope_rel, include_gitignored)
     index_paths = set(actual_index_paths)
     parsed_note_entries, parsed_child_entries = parse_all_index_entries(root, actual_index_paths)
+    current_paths = set(current_files)
+    indexed_current = set(parsed_note_entries) & current_paths
 
     if old_files:
         scoped_old = {rel for rel in old_files if is_under_scope(rel, scope_rel)}
-        current_paths = set(current_files)
-        new_files = current_paths - set(old_files)
+        new_files = current_paths - set(old_files) - indexed_current
         missing_files = scoped_old - current_paths
         changed_files = {
             rel
@@ -590,8 +591,6 @@ def build_plan(
             if old_files[rel].get("hash") != current_files[rel].hash
         }
     else:
-        current_paths = set(current_files)
-        indexed_current = set(parsed_note_entries) & current_paths
         new_files = current_paths - indexed_current
         missing_files = set()
         changed_files = set()
@@ -1384,6 +1383,18 @@ def run_self_test() -> None:
         text = (a / INDEX_FILENAME).read_text(encoding="utf-8")
         assert BEGIN_TEMPLATE.format(name="notes") in text
         assert "old summary" in text
+
+        d = root / "D"
+        d.mkdir()
+        (d / "indexed.md").write_text("indexed\n", encoding="utf-8")
+        (d / INDEX_FILENAME).write_text(
+            "# D 内容索引\n\n1. [Indexed](indexed.md)：indexed summary\n",
+            encoding="utf-8",
+        )
+        plan = build_plan(root, state_path, migrate=True)
+        assert "D/indexed.md" not in plan.new_files
+        assert plan.files["D/indexed.md"].summary == "indexed summary"
+        shutil.rmtree(d)
 
         (a / "new.md").write_text("new\n", encoding="utf-8")
         plan = build_plan(root, state_path, migrate=True)
