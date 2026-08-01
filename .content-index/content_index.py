@@ -202,6 +202,7 @@ class Plan:
     changed_files: set[str]
     missing_files: set[str]
     moved_files: dict[str, str]
+    pruned_missing: set[str]
     index_text_updates: dict[str, str]
     index_creates: set[str]
     warnings: list[str]
@@ -567,6 +568,7 @@ def build_plan(
     include_gitignored: bool = False,
     migrate: bool = False,
     create_indexes: bool = True,
+    prune_missing: bool = False,
 ) -> Plan:
     old_state = load_state(state_path)
     old_files: dict[str, Any] = old_state.get("files", {})
@@ -596,6 +598,7 @@ def build_plan(
     for old_rel, new_rel in moved_files.items():
         missing_files.discard(old_rel)
         new_files.discard(new_rel)
+    pruned_missing = set(missing_files) if prune_missing else set()
 
     files: dict[str, FileRecord] = {}
     today = today_iso()
@@ -652,6 +655,8 @@ def build_plan(
         )
 
     for rel in sorted(missing_files):
+        if rel in pruned_missing:
+            continue
         old = old_files.get(rel, {})
         existing = first_entry(parsed_note_entries, rel)
         summary = existing.summary if existing else old.get("summary") or TODO_MARKER
@@ -670,6 +675,23 @@ def build_plan(
         )
 
     indexes = build_index_state(files)
+    pruned_missing_by_index: dict[str, set[str]] = {}
+    for rel in pruned_missing:
+        old = old_files.get(rel, {})
+        owner = old.get("owner_index") or owner_index_for_note(rel)
+        pruned_missing_by_index.setdefault(owner, set()).add(rel)
+        if owner in index_paths:
+            indexes.setdefault(
+                owner,
+                {
+                    "scope": dir_rel_for_index(owner),
+                    "owner_kind": "leaf",
+                    "managed_blocks": ["children", "notes"],
+                    "direct_note_count": 0,
+                    "child_count": 0,
+                    "children": [],
+                },
+            )
     if create_indexes:
         index_paths |= set(indexes)
     index_text_updates, index_creates, warnings = build_index_updates(
@@ -681,6 +703,7 @@ def build_plan(
         parsed_child_entries,
         migrate=migrate,
         create_indexes=create_indexes,
+        pruned_missing_by_index=pruned_missing_by_index,
     )
 
     return Plan(
@@ -697,6 +720,7 @@ def build_plan(
         changed_files=changed_files,
         missing_files=missing_files,
         moved_files=moved_files,
+        pruned_missing=pruned_missing,
         index_text_updates=index_text_updates,
         index_creates=index_creates,
         warnings=warnings,
@@ -764,6 +788,7 @@ def build_index_updates(
     *,
     migrate: bool,
     create_indexes: bool,
+    pruned_missing_by_index: dict[str, set[str]],
 ) -> tuple[dict[str, str], set[str], list[str]]:
     files_by_index: dict[str, list[FileRecord]] = {}
     for record in files.values():
@@ -810,7 +835,9 @@ def build_index_updates(
         text = remove_unmanaged_duplicate_entries(
             text,
             index_rel,
-            note_targets={record.rel for record in notes} | descendant_note_targets,
+            note_targets={record.rel for record in notes}
+            | descendant_note_targets
+            | pruned_missing_by_index.get(index_rel, set()),
             child_targets=set(children),
         )
 
@@ -1082,6 +1109,7 @@ def summarize_plan(plan: Plan) -> dict[str, int]:
         "changed": len(plan.changed_files),
         "missing": len(plan.missing_files),
         "moved": len(plan.moved_files),
+        "pruned_missing": len(plan.pruned_missing),
         "index_updates": len(plan.index_text_updates),
         "index_creates": len(plan.index_creates),
         "warnings": len(plan.warnings),
@@ -1292,6 +1320,10 @@ def run_self_test() -> None:
         write_plan(plan)
         text = (a / INDEX_FILENAME).read_text(encoding="utf-8")
         assert MISSING_MARKER in text
+        plan = build_plan(root, state_path, migrate=True, prune_missing=True)
+        write_plan(plan)
+        text = (a / INDEX_FILENAME).read_text(encoding="utf-8")
+        assert "old.md" not in text
 
         c = root / "B" / "C"
         c.mkdir(parents=True)
@@ -1322,6 +1354,11 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
         cmd.add_argument("--show-paths", action="store_true")
         cmd.add_argument("--migrate", action="store_true", help="Add managed blocks to legacy indexes.")
         cmd.add_argument("--no-create-indexes", action="store_true", help="Do not create missing 内容索引.md files.")
+        cmd.add_argument(
+            "--prune-missing",
+            action="store_true",
+            help="Remove already-missing source-note entries from indexes and state.",
+        )
         if name == "sync":
             cmd.add_argument("--write", action="store_true", help="Write index and state changes.")
             cmd.add_argument("--todo-report", action="store_true", help="Write runtime/TODO.md after sync.")
@@ -1358,6 +1395,7 @@ def main(argv: list[str] | None = None) -> int:
             include_gitignored=args.include_gitignored,
             migrate=args.migrate,
             create_indexes=not args.no_create_indexes,
+            prune_missing=args.prune_missing,
         )
         print_plan_summary(plan, show_paths=args.show_paths)
         if args.command == "sync":

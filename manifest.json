@@ -1,0 +1,9 @@
+{
+  "id": "content-index-sync",
+  "name": "Content Index Sync",
+  "version": "1.0.0",
+  "minAppVersion": "1.5.0",
+  "description": "Run incremental 内容索引 maintenance from Obsidian.",
+  "author": "Content Index Sync Contributors",
+  "isDesktopOnly": true
+}
