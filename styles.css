@@ -11,6 +11,28 @@
   margin: 12px 0;
 }
 
+.content-index-sync-index-group {
+  border-top: 1px solid var(--background-modifier-border);
+  margin: 6px 0;
+  padding: 10px 0;
+}
+
+.content-index-sync-index-summary {
+  cursor: pointer;
+  line-height: 1.45;
+}
+
+.content-index-sync-index-folder {
+  font-weight: 700;
+  overflow-wrap: anywhere;
+}
+
+.content-index-sync-index-count,
+.content-index-sync-index-statuses {
+  color: var(--text-muted);
+  font-size: var(--font-ui-small);
+}
+
 .content-index-sync-task {
   border: 1px solid var(--background-modifier-border);
   border-radius: 6px;

@@ -17,7 +17,9 @@ const DEFAULT_SETTINGS = {
   logPath: ".obsidian/plugins/content-index-sync/runtime/obsidian-plugin.log",
   lastAutoRunDate: "",
   lastRunAt: "",
-  lastStatus: "not_run"
+  lastStatus: "not_run",
+  lastOpenedTaskKey: "",
+  lastOpenedTaskAt: ""
 };
 
 module.exports = class ContentIndexSyncPlugin extends Plugin {
@@ -30,6 +32,7 @@ module.exports = class ContentIndexSyncPlugin extends Plugin {
     this.addRibbonIcon("refresh-cw", "同步内容索引", () => this.runManualSync());
     this.addRibbonIcon("clipboard-list", "查看待整理索引", () => this.showTaskDashboard());
     this.addRibbonIcon("file-search", "整理下一个索引条目", () => this.openNextTask());
+    this.addRibbonIcon("rotate-ccw", "重置索引整理位置", () => this.resetTaskCursor());
     this.addRibbonIcon("book-open", "打开当前笔记的内容索引", () => this.openCurrentFileIndex());
     this.addRibbonIcon("folder-sync", "同步当前文件夹索引", () => this.syncCurrentFolder());
     this.addRibbonIcon("shield-check", "验证内容索引", () => this.runValidation());
@@ -62,6 +65,11 @@ module.exports = class ContentIndexSyncPlugin extends Plugin {
       callback: () => this.openNextTask()
     });
     this.addCommand({
+      id: "reset-content-index-task-cursor",
+      name: "重置内容索引整理位置",
+      callback: () => this.resetTaskCursor()
+    });
+    this.addCommand({
       id: "open-current-file-content-index",
       name: "打开当前笔记的内容索引",
       callback: () => this.openCurrentFileIndex()
@@ -90,6 +98,9 @@ module.exports = class ContentIndexSyncPlugin extends Plugin {
 
   async loadSettings() {
     this.settings = Object.assign({}, DEFAULT_SETTINGS, await this.loadData());
+    if (migrateLegacySettings(this.settings)) {
+      await this.saveData(this.settings);
+    }
   }
 
   async saveSettings() {
@@ -145,9 +156,15 @@ module.exports = class ContentIndexSyncPlugin extends Plugin {
       return;
     }
     const folder = parentPath(active.path);
-    const args = `--scope "${folder}" ${this.settings.manualArgs}`;
+    await this.syncFolder(folder, "当前文件夹内容索引同步");
+  }
+
+  async syncFolder(folder, label) {
+    const args = folder
+      ? `--scope ${quoteCommandArg(normalizeVaultPath(folder))} ${this.settings.manualArgs}`
+      : this.settings.manualArgs;
     await this.runScript(args, {
-      label: "当前文件夹内容索引同步",
+      label,
       showSuccessModal: true,
       showFailureModal: true
     });
@@ -184,6 +201,25 @@ module.exports = class ContentIndexSyncPlugin extends Plugin {
 
     const args = [this.settings.scriptPath, ...splitCommandLine(argString)];
     const commandText = `${this.settings.pythonCommand} ${args.join(" ")}`;
+    const scriptPath = vaultRelToFsPath(vaultPath, this.settings.scriptPath);
+    if (!fs.existsSync(scriptPath)) {
+      const message = `找不到内容索引 engine：${this.settings.scriptPath}`;
+      this.settings.lastRunAt = new Date().toISOString();
+      this.settings.lastStatus = "failed";
+      await this.saveSettings();
+      appendLog(
+        vaultPath,
+        this.settings.logPath,
+        commandText,
+        { exitCode: "missing_script", stdout: "", stderr: message },
+        message
+      );
+      new Notice(`${options.label}失败：${message}`, 10000);
+      if (options.showFailureModal) {
+        new OutputModal(this.app, `${options.label}失败`, message).open();
+      }
+      return;
+    }
     this.isRunning = true;
     this.settings.lastRunAt = new Date().toISOString();
     this.settings.lastStatus = "running";
@@ -237,20 +273,40 @@ module.exports = class ContentIndexSyncPlugin extends Plugin {
   }
 
   async openNextTask() {
-    const tasks = this.loadTasks();
-    if (!tasks || !tasks.tasks.length) {
+    const payload = this.loadTasks();
+    const tasks = payload ? payload.tasks || [] : [];
+    if (!tasks.length) {
       new Notice("当前没有待整理索引任务。", 5000);
       return;
     }
-    await this.openTask(tasks.tasks[0]);
+    const index = nextTaskIndex(tasks, this.settings.lastOpenedTaskKey);
+    await this.openTask(tasks[index]);
   }
 
   async openTask(task) {
+    await this.rememberTask(task);
     if (task.source_exists) {
       await this.openVaultFile(task.source_note, false);
     }
     await this.openVaultFile(task.owner_index, true);
     new Notice(task.action_hint || "请整理该索引条目。", 7000);
+  }
+
+  async rememberTask(task) {
+    const key = taskKey(task);
+    if (!key) {
+      return;
+    }
+    this.settings.lastOpenedTaskKey = key;
+    this.settings.lastOpenedTaskAt = new Date().toISOString();
+    await this.saveSettings();
+  }
+
+  async resetTaskCursor() {
+    this.settings.lastOpenedTaskKey = "";
+    this.settings.lastOpenedTaskAt = "";
+    await this.saveSettings();
+    new Notice("索引整理位置已重置；下次会从待整理清单第一项开始。", 6000);
   }
 
   async openCurrentFileIndex() {
@@ -416,9 +472,23 @@ class ContentIndexSyncSettingTab extends PluginSettingTab {
 
     new Setting(containerEl)
       .setName("待整理面板")
-      .setDesc("查看新增、变更、缺失和疑似移动的索引任务。")
+      .setDesc("按所属内容索引文件夹折叠查看新增、变更、缺失和疑似移动的任务。")
       .addButton((button) =>
         button.setButtonText("打开").onClick(() => this.plugin.showTaskDashboard())
+      );
+
+    new Setting(containerEl)
+      .setName("整理下一个")
+      .setDesc("按上次打开的位置继续跳转下一条待整理任务。")
+      .addButton((button) =>
+        button.setButtonText("打开").onClick(() => this.plugin.openNextTask())
+      );
+
+    new Setting(containerEl)
+      .setName("重置整理位置")
+      .setDesc("清空上次跳转记忆，下次从待整理清单第一项开始。")
+      .addButton((button) =>
+        button.setButtonText("重置").onClick(() => this.plugin.resetTaskCursor())
       );
 
     new Setting(containerEl)
@@ -448,34 +518,80 @@ class TaskDashboardModal extends Modal {
     const toolbar = contentEl.createDiv({ cls: "content-index-sync-toolbar" });
     toolbar.createEl("button", { text: "同步" }).onclick = () => this.plugin.runManualSync();
     toolbar.createEl("button", { text: "整理下一个" }).onclick = () => this.plugin.openNextTask();
+    toolbar.createEl("button", { text: "重置整理位置" }).onclick = () => this.plugin.resetTaskCursor();
     toolbar.createEl("button", { text: "验证" }).onclick = () => this.plugin.runValidation();
     toolbar.createEl("button", { text: "日志" }).onclick = () => this.plugin.showLog();
 
-    const groups = groupTasks(this.payload.tasks || []);
-    for (const status of ["todo", "review", "missing", "moved", "private"]) {
-      const tasks = groups[status] || [];
-      if (!tasks.length) {
-        continue;
+    const ownerGroups = groupTasksByOwnerIndex(this.payload.tasks || []);
+    if (!ownerGroups.length) {
+      contentEl.createEl("p", { text: "当前没有待整理索引任务。" });
+      return;
+    }
+
+    const foldToolbar = contentEl.createDiv({ cls: "content-index-sync-toolbar" });
+    const detailsList = [];
+    foldToolbar.createEl("button", { text: "展开全部文件夹" }).onclick = () => {
+      for (const details of detailsList) {
+        details.open = true;
       }
-      contentEl.createEl("h3", { text: `${statusLabel(status)}（${tasks.length}）` });
-      for (const task of tasks) {
-        const row = contentEl.createDiv({ cls: `content-index-sync-task content-index-sync-task-${status}` });
-        row.createEl("div", { text: task.title || task.source_note, cls: "content-index-sync-task-title" });
-        row.createEl("div", {
-          text: `源笔记：${task.source_note}`,
-          cls: "content-index-sync-task-path"
-        });
-        row.createEl("div", {
-          text: `应整理索引：${task.owner_index}${task.line_hint ? `:${task.line_hint}` : ""}`,
-          cls: "content-index-sync-task-path"
-        });
-        row.createEl("div", { text: task.action_hint || "", cls: "content-index-sync-task-hint" });
-        const buttons = row.createDiv({ cls: "content-index-sync-task-actions" });
-        buttons.createEl("button", { text: "同时打开" }).onclick = () => this.plugin.openTask(task);
-        if (task.source_exists) {
-          buttons.createEl("button", { text: "源笔记" }).onclick = () => this.plugin.openVaultFile(task.source_note, false);
+    };
+    foldToolbar.createEl("button", { text: "折叠全部文件夹" }).onclick = () => {
+      for (const details of detailsList) {
+        details.open = false;
+      }
+    };
+
+    for (const group of ownerGroups) {
+      const details = contentEl.createEl("details", { cls: "content-index-sync-index-group" });
+      detailsList.push(details);
+
+      const summary = details.createEl("summary", { cls: "content-index-sync-index-summary" });
+      summary.createEl("span", { text: `${group.folderLabel} `, cls: "content-index-sync-index-folder" });
+      summary.createEl("span", { text: `(${group.tasks.length}) `, cls: "content-index-sync-index-count" });
+      summary.createEl("span", { text: statusCountsText(group.tasks), cls: "content-index-sync-index-statuses" });
+
+      details.createEl("div", {
+        text: `索引：${group.ownerIndex}`,
+        cls: "content-index-sync-task-path"
+      });
+
+      const groupActions = details.createDiv({ cls: "content-index-sync-task-actions" });
+      groupActions.createEl("button", { text: "打开索引" }).onclick = () => this.plugin.openVaultFile(group.ownerIndex, true);
+      groupActions.createEl("button", { text: "同步此文件夹" }).onclick = () =>
+        this.plugin.syncFolder(group.folder, "指定文件夹内容索引同步");
+
+      const statusGroups = groupTasks(group.tasks);
+      for (const status of ["todo", "review", "missing", "moved", "private"]) {
+        const tasks = statusGroups[status] || [];
+        if (!tasks.length) {
+          continue;
         }
-        buttons.createEl("button", { text: "索引" }).onclick = () => this.plugin.openVaultFile(task.owner_index, true);
+        details.createEl("h3", { text: `${statusLabel(status)}（${tasks.length}）` });
+        for (const task of tasks) {
+          const row = details.createDiv({ cls: `content-index-sync-task content-index-sync-task-${status}` });
+          row.createEl("div", { text: task.title || task.source_note, cls: "content-index-sync-task-title" });
+          row.createEl("div", {
+            text: `源笔记：${task.source_note}`,
+            cls: "content-index-sync-task-path"
+          });
+          row.createEl("div", {
+            text: `应整理索引：${task.owner_index}${task.line_hint ? `:${task.line_hint}` : ""}`,
+            cls: "content-index-sync-task-path"
+          });
+          row.createEl("div", { text: task.action_hint || "", cls: "content-index-sync-task-hint" });
+          const buttons = row.createDiv({ cls: "content-index-sync-task-actions" });
+          buttons.createEl("button", { text: "同时打开" }).onclick = () => this.plugin.openTask(task);
+          if (task.source_exists) {
+            buttons.createEl("button", { text: "源笔记" }).onclick = async () => {
+              await this.plugin.rememberTask(task);
+              await this.plugin.openVaultFile(task.source_note, false);
+            };
+          }
+          buttons.createEl("button", { text: "索引" }).onclick = async () => {
+            await this.plugin.rememberTask(task);
+            await this.plugin.openVaultFile(task.owner_index, true);
+          };
+        }
       }
     }
   }
@@ -588,6 +704,10 @@ function splitCommandLine(value) {
   return args;
 }
 
+function quoteCommandArg(value) {
+  return `"${String(value).replace(/\\/g, "\\\\").replace(/"/g, "\\\"")}"`;
+}
+
 function localDateString() {
   const now = new Date();
   const year = now.getFullYear();
@@ -641,6 +761,60 @@ function vaultRelToFsPath(vaultPath, relPath) {
   return path.join(vaultPath, ...relPath.split(/[\\/]/));
 }
 
+function normalizeVaultPath(value) {
+  return String(value || "").trim().replace(/\\/g, "/").replace(/^\.\/+/, "");
+}
+
+function migrateLegacySettings(settings) {
+  let changed = false;
+  let migratedScriptPath = false;
+  const legacyPaths = {
+    scriptPath: [
+      ".content-index/content_index.py",
+      ".obsidian/plugins/content-index-sync/engine/content_index.py"
+    ],
+    todoPath: [
+      ".content-index/runtime/TODO.md",
+      ".obsidian/plugins/content-index-sync/runtime/TODO.md"
+    ],
+    tasksPath: [
+      ".content-index/runtime/tasks.json",
+      ".obsidian/plugins/content-index-sync/runtime/tasks.json"
+    ],
+    logPath: [
+      ".content-index/runtime/obsidian-plugin.log",
+      ".obsidian/plugins/content-index-sync/runtime/obsidian-plugin.log"
+    ]
+  };
+
+  for (const [key, [oldPath, newPath]] of Object.entries(legacyPaths)) {
+    if (normalizeVaultPath(settings[key]) === oldPath) {
+      settings[key] = newPath;
+      changed = true;
+      if (key === "scriptPath") {
+        migratedScriptPath = true;
+      }
+    }
+  }
+
+  if (typeof settings.lastOpenedTaskKey !== "string") {
+    settings.lastOpenedTaskKey = "";
+    changed = true;
+  }
+  if (typeof settings.lastOpenedTaskAt !== "string") {
+    settings.lastOpenedTaskAt = "";
+    changed = true;
+  }
+
+  if (migratedScriptPath && settings.lastStatus === "failed") {
+    settings.lastStatus = "not_run";
+    settings.lastAutoRunDate = "";
+    changed = true;
+  }
+
+  return changed;
+}
+
 function parentPath(filePath) {
   const index = filePath.lastIndexOf("/");
   return index === -1 ? "" : filePath.slice(0, index);
@@ -663,6 +837,49 @@ function groupTasks(tasks) {
   return groups;
 }
 
+function groupTasksByOwnerIndex(tasks) {
+  const groups = new Map();
+  for (const task of tasks) {
+    const ownerIndex = task.owner_index || "内容索引.md";
+    if (!groups.has(ownerIndex)) {
+      const folder = parentPath(ownerIndex);
+      groups.set(ownerIndex, {
+        ownerIndex,
+        folder,
+        folderLabel: folder || "仓库根目录",
+        tasks: []
+      });
+    }
+    groups.get(ownerIndex).tasks.push(task);
+  }
+  return Array.from(groups.values()).sort((a, b) => a.ownerIndex.localeCompare(b.ownerIndex));
+}
+
+function taskKey(task) {
+  if (!task) {
+    return "";
+  }
+  return [
+    task.status || "",
+    task.owner_index || "",
+    task.source_note || "",
+    task.line_hint || ""
+  ].join("\u001f");
+}
+
+function nextTaskIndex(tasks, lastOpenedTaskKey) {
+  if (!lastOpenedTaskKey) {
+    return 0;
+  }
+  const keys = tasks.map(taskKey);
+  const exact = keys.indexOf(lastOpenedTaskKey);
+  if (exact !== -1) {
+    return (exact + 1) % tasks.length;
+  }
+  const next = keys.findIndex((key) => key > lastOpenedTaskKey);
+  return next === -1 ? 0 : next;
+}
+
 function statusLabel(status) {
   return {
     todo: "新增笔记待摘要",
@@ -671,6 +888,27 @@ function statusLabel(status) {
     moved: "疑似移动待确认",
     private: "私密占位"
   }[status] || status;
+}
+
+function statusShortLabel(status) {
+  return {
+    todo: "新增",
+    review: "复核",
+    missing: "缺失",
+    moved: "移动",
+    private: "私密"
+  }[status] || status;
+}
+
+function statusCountsText(tasks) {
+  const groups = groupTasks(tasks);
+  return ["todo", "review", "missing", "moved", "private"]
+    .map((status) => {
+      const count = groups[status] ? groups[status].length : 0;
+      return count ? `${statusShortLabel(status)} ${count}` : "";
+    })
+    .filter(Boolean)
+    .join(" / ");
 }
 
 function tailLines(text, count) {
