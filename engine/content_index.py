@@ -1009,7 +1009,7 @@ def render_children_block(
     parsed_child_entries: dict[str, list[IndexEntry]],
 ) -> str:
     lines = []
-    existing_order = order_from_entries(parsed_child_entries)
+    existing_order = order_from_entry_list(entries_in_index(parsed_child_entries, index_rel))
     existing_targets = set(child_index_rels)
     for entry in entries_in_index(parsed_child_entries, index_rel):
         if entry.target_rel in existing_targets:
@@ -1063,11 +1063,14 @@ def relative_link(index_rel: str, target_rel: str) -> str:
 
 
 def order_from_entries(entries_by_target: dict[str, list[IndexEntry]]) -> dict[str, int]:
+    return order_from_entry_list([entry for entries in entries_by_target.values() for entry in entries])
+
+
+def order_from_entry_list(entries: list[IndexEntry]) -> dict[str, int]:
     order: dict[str, int] = {}
-    for entries in entries_by_target.values():
-        for entry in entries:
-            if entry.target_rel not in order:
-                order[entry.target_rel] = entry.line_no
+    for entry in entries:
+        if entry.target_rel not in order:
+            order[entry.target_rel] = entry.line_no
     return order
 
 
@@ -1204,6 +1207,27 @@ def todo_reset_count(plan: Plan) -> int:
     return count
 
 
+def child_todo_reset_count(plan: Plan) -> int:
+    existing_done = {
+        (entry.index_rel, entry.target_rel)
+        for entries in plan.parsed_child_entries.values()
+        for entry in entries
+        if summary_status(entry.summary) == "done"
+    }
+    count = 0
+    for index_rel, text in plan.index_text_updates.items():
+        for line in text.splitlines():
+            match = ENTRY_RE.match(line) or BULLET_RE.match(line)
+            if not match:
+                continue
+            target_rel = resolve_markdown_link(index_rel, match.group("link"))
+            if not target_rel or PurePosixPath(target_rel).name != INDEX_FILENAME:
+                continue
+            if (index_rel, target_rel) in existing_done and summary_status(match.group("summary").strip()) == "todo":
+                count += 1
+    return count
+
+
 def large_todo_reset_threshold(source_count: int) -> int:
     return max(LARGE_TODO_RESET_LIMIT, int(source_count * LARGE_TODO_RESET_RATIO))
 
@@ -1211,12 +1235,19 @@ def large_todo_reset_threshold(source_count: int) -> int:
 def assert_safe_to_write(plan: Plan, *, allow_large_todo_reset: bool = False) -> None:
     source_count = sum(1 for record in plan.files.values() if record.file_status == "present")
     reset_count = todo_reset_count(plan)
+    child_reset_count = child_todo_reset_count(plan)
     threshold = large_todo_reset_threshold(source_count)
     if not allow_large_todo_reset and reset_count > threshold:
         raise RuntimeError(
             "large_todo_reset: refusing to reset "
             f"{reset_count} existing summaries to {TODO_MARKER} "
             f"(threshold {threshold}). Re-run with --allow-large-todo-reset only after manual review."
+        )
+    if not allow_large_todo_reset and child_reset_count:
+        raise RuntimeError(
+            "child_todo_reset: refusing to reset "
+            f"{child_reset_count} existing child summaries to {TODO_MARKER}. "
+            "Re-run with --allow-large-todo-reset only after manual review."
         )
 
 
@@ -1243,6 +1274,7 @@ def summarize_plan(plan: Plan) -> dict[str, int]:
         "todo": sum(1 for record in plan.files.values() if record.summary_status == "todo"),
         "review": sum(1 for record in plan.files.values() if record.summary_status == "review"),
         "todo_resets": todo_reset_count(plan),
+        "child_todo_resets": child_todo_reset_count(plan),
     }
     return statuses
 
@@ -1642,6 +1674,89 @@ def run_self_test() -> None:
         else:
             raise AssertionError("large_todo_reset guard did not fire")
         assert_safe_to_write(fake_plan, allow_large_todo_reset=True)
+
+        child_guard_plan = Plan(
+            root=root,
+            state_path=state_path,
+            scope_rel="",
+            old_state={},
+            files={},
+            indexes={},
+            parsed_note_entries={},
+            parsed_child_entries={
+                "Child/内容索引.md": [
+                    IndexEntry(
+                        index_rel=INDEX_FILENAME,
+                        target_rel="Child/内容索引.md",
+                        title="Child",
+                        summary="existing child summary",
+                        kind="child",
+                        line_no=1,
+                    )
+                ]
+            },
+            actual_index_paths=set(),
+            index_paths={INDEX_FILENAME},
+            new_files=set(),
+            changed_files=set(),
+            missing_files=set(),
+            moved_files={},
+            pruned_missing=set(),
+            index_text_updates={
+                INDEX_FILENAME: (
+                    "# 内容索引\n\n"
+                    f"{managed_block('children', f'- [Child](Child/内容索引.md)：{TODO_MARKER}')}\n"
+                )
+            },
+            index_creates=set(),
+            warnings=[],
+        )
+        assert child_todo_reset_count(child_guard_plan) == 1
+        try:
+            assert_safe_to_write(child_guard_plan)
+        except RuntimeError as exc:
+            assert "child_todo_reset" in str(exc)
+        else:
+            raise AssertionError("child_todo_reset guard did not fire")
+        assert_safe_to_write(child_guard_plan, allow_large_todo_reset=True)
+
+        child_order_entries = {
+            "RootLate/内容索引.md": [
+                IndexEntry(
+                    index_rel=INDEX_FILENAME,
+                    target_rel="RootLate/内容索引.md",
+                    title="RootLate",
+                    summary="root late",
+                    kind="child",
+                    line_no=20,
+                )
+            ],
+            "Shared/内容索引.md": [
+                IndexEntry(
+                    index_rel=INDEX_FILENAME,
+                    target_rel="Shared/内容索引.md",
+                    title="Shared",
+                    summary="root shared",
+                    kind="child",
+                    line_no=30,
+                ),
+                IndexEntry(
+                    index_rel="Other/内容索引.md",
+                    target_rel="Shared/内容索引.md",
+                    title="Shared",
+                    summary="other shared",
+                    kind="child",
+                    line_no=1,
+                ),
+            ],
+        }
+        child_order_block = render_children_block(
+            root,
+            INDEX_FILENAME,
+            ["Shared/内容索引.md", "RootLate/内容索引.md"],
+            child_order_entries,
+        )
+        assert child_order_block.splitlines()[0].startswith("- [RootLate]")
 
         task_order = root / "TaskOrder"
         task_order.mkdir()
