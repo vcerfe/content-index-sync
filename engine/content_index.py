@@ -618,6 +618,7 @@ def build_plan(
     migrate: bool = False,
     create_indexes: bool = True,
     prune_missing: bool = False,
+    prune_missing_paths: set[str] | None = None,
 ) -> Plan:
     old_state = load_state(state_path)
     old_files: dict[str, Any] = old_state.get("files", {})
@@ -646,7 +647,8 @@ def build_plan(
     for old_rel, new_rel in moved_files.items():
         missing_files.discard(old_rel)
         new_files.discard(new_rel)
-    pruned_missing = set(missing_files) if prune_missing else set()
+    requested_prune_missing = {normalize_rel_string(rel) for rel in (prune_missing_paths or set())}
+    pruned_missing = set(missing_files) if prune_missing else missing_files & requested_prune_missing
 
     files: dict[str, FileRecord] = {}
     run_at = now_iso()
@@ -1445,6 +1447,16 @@ def task_action_hint(record: FileRecord) -> str:
     return "检查该条目的索引状态。"
 
 
+def high_confidence_move_candidates(record: FileRecord, records: list[FileRecord]) -> list[str]:
+    if record.summary_status != "missing" or not record.hash:
+        return []
+    return sorted(
+        candidate.rel
+        for candidate in records
+        if candidate.file_status == "present" and candidate.rel != record.rel and candidate.hash == record.hash
+    )
+
+
 def index_line_hints(root: Path, owner_indexes: set[str]) -> dict[tuple[str, str], int]:
     hints: dict[tuple[str, str], int] = {}
     for index_rel in owner_indexes:
@@ -1455,10 +1467,10 @@ def index_line_hints(root: Path, owner_indexes: set[str]) -> dict[tuple[str, str
 
 def build_tasks(root: Path, state_path: Path, *, limit: int | None = None) -> list[dict[str, Any]]:
     state = load_state(state_path)
-    records = [FileRecord(**record) for record in state.get("files", {}).values()]
+    all_records = [FileRecord(**record) for record in state.get("files", {}).values()]
     records = [
         record
-        for record in records
+        for record in all_records
         if record.summary_status in {"todo", "review", "missing", "moved", "private"}
         or any(marker in record.summary for marker in KNOWN_MARKERS)
     ]
@@ -1470,6 +1482,7 @@ def build_tasks(root: Path, state_path: Path, *, limit: int | None = None) -> li
     tasks: list[dict[str, Any]] = []
     for number, record in enumerate(records, start=1):
         source_path = rel_to_path(root, record.rel)
+        move_candidates = high_confidence_move_candidates(record, all_records)
         tasks.append(
             {
                 "id": f"task-{number:05d}",
@@ -1486,6 +1499,7 @@ def build_tasks(root: Path, state_path: Path, *, limit: int | None = None) -> li
                 "task_changed_at": record.task_changed_at,
                 "last_seen": record.last_seen,
                 "task_sort_time": task_time(record),
+                "high_confidence_move_candidates": move_candidates,
                 "action_hint": task_action_hint(record),
             }
         )
@@ -1502,6 +1516,95 @@ def write_tasks_file(root: Path, state_path: Path, tasks_path: Path, *, limit: i
     }
     write_json_atomic(tasks_path, payload)
     return path_to_rel(root, tasks_path)
+
+
+def prune_targets_from_notes_block(text: str, index_rel: str, targets: set[str]) -> tuple[str, int]:
+    lines = text.splitlines()
+    output: list[str] = []
+    inside_notes = False
+    removed = 0
+    number = 1
+
+    for line in lines:
+        if line == BEGIN_TEMPLATE.format(name="notes"):
+            inside_notes = True
+            number = 1
+            output.append(line)
+            continue
+        if line == END_TEMPLATE.format(name="notes"):
+            inside_notes = False
+            output.append(line)
+            continue
+        if inside_notes:
+            match = ENTRY_RE.match(line) or BULLET_RE.match(line)
+            if match:
+                target = resolve_markdown_link(index_rel, match.group("link"))
+                if target in targets:
+                    removed += 1
+                    continue
+                if ENTRY_RE.match(line):
+                    start, end = match.span("num")
+                    line = f"{line[:start]}{number}{line[end:]}"
+                    number += 1
+        output.append(line)
+
+    return "\n".join(output) + ("\n" if text.endswith("\n") else ""), removed
+
+
+def prune_missing_entries(root: Path, state_path: Path, paths: set[str], *, write: bool) -> dict[str, Any]:
+    state = load_state(state_path)
+    files = dict(state.get("files", {}))
+    records = [FileRecord(**record) for record in files.values()]
+    targets = {normalize_rel_string(path) for path in paths}
+    invalid = sorted(
+        rel
+        for rel in targets
+        if rel not in files
+        or files[rel].get("file_status") != "missing"
+        or files[rel].get("summary_status") != "missing"
+    )
+    if invalid:
+        raise RuntimeError("prune_missing_path_not_missing: " + ", ".join(invalid))
+
+    candidates = {
+        rel: high_confidence_move_candidates(FileRecord(**files[rel]), records)
+        for rel in targets
+    }
+    by_index: dict[str, set[str]] = {}
+    for rel in targets:
+        by_index.setdefault(files[rel]["owner_index"], set()).add(rel)
+
+    updates: dict[str, str] = {}
+    removed = 0
+    for index_rel, index_targets in sorted(by_index.items()):
+        index_path = rel_to_path(root, index_rel)
+        if not index_path.exists():
+            raise RuntimeError(f"missing_owner_index: {index_rel}")
+        text = index_path.read_text(encoding="utf-8", errors="replace")
+        updated, count = prune_targets_from_notes_block(text, index_rel, index_targets)
+        if count != len(index_targets):
+            unresolved = ", ".join(sorted(index_targets))
+            raise RuntimeError(f"missing_index_entry: {index_rel}: {unresolved}")
+        removed += count
+        if updated != text:
+            updates[index_rel] = updated
+
+    if write:
+        for index_rel, text in updates.items():
+            write_text_atomic(rel_to_path(root, index_rel), text)
+        for rel in targets:
+            files.pop(rel, None)
+        state["files"] = {rel: files[rel] for rel in sorted(files)}
+        state["generated_at"] = now_iso()
+        write_json_atomic(state_path, state)
+
+    return {
+        "requested": len(targets),
+        "removed": removed,
+        "index_updates": len(updates),
+        "paths": sorted(targets),
+        "high_confidence_move_candidates": candidates,
+    }
 
 
 def run_migrate(root: Path, scope_rel: str, *, include_gitignored: bool, write: bool) -> int:
@@ -1582,10 +1685,28 @@ def run_self_test() -> None:
         write_plan(plan)
         text = (a / INDEX_FILENAME).read_text(encoding="utf-8")
         assert MISSING_MARKER in text
-        plan = build_plan(root, state_path, migrate=True, prune_missing=True)
+
+        (a / "missing-peer.md").write_text("peer\n", encoding="utf-8")
+        plan = build_plan(root, state_path, migrate=True)
+        write_plan(plan)
+        (a / "missing-peer.md").unlink()
+        plan = build_plan(root, state_path, migrate=True, prune_missing_paths={"A/old.md"})
         write_plan(plan)
         text = (a / INDEX_FILENAME).read_text(encoding="utf-8")
         assert "old.md" not in text
+        assert "missing-peer.md" in text and MISSING_MARKER in text
+
+        result = prune_missing_entries(root, state_path, {"A/missing-peer.md"}, write=True)
+        text = (a / INDEX_FILENAME).read_text(encoding="utf-8")
+        state = load_state(state_path)
+        assert result["removed"] == 1
+        assert "missing-peer.md" not in text
+        assert "A/missing-peer.md" not in state["files"]
+
+        plan = build_plan(root, state_path, migrate=True, prune_missing=True)
+        write_plan(plan)
+        text = (a / INDEX_FILENAME).read_text(encoding="utf-8")
+        assert "old.md" not in text and "missing-peer.md" not in text
 
         c = root / "B" / "C"
         c.mkdir(parents=True)
@@ -1763,6 +1884,7 @@ def run_self_test() -> None:
         (task_order / "old.md").write_text("old task\n", encoding="utf-8")
         (task_order / "new.md").write_text("new task\n", encoding="utf-8")
         (task_order / "same-day.md").write_text("same day task\n", encoding="utf-8")
+        (task_order / "candidate.md").write_text("candidate task\n", encoding="utf-8")
         task_order_state = state_path.parent / "task-order-state.json"
         write_json_atomic(
             task_order_state,
@@ -1802,12 +1924,35 @@ def run_self_test() -> None:
                         first_seen_at="2026-01-02",
                         task_changed_at="2026-01-02T12:00:00+00:00",
                     ).to_json(),
+                    "TaskOrder/missing.md": FileRecord(
+                        rel="TaskOrder/missing.md",
+                        hash="same-hash",
+                        size=1,
+                        mtime_ns=1,
+                        owner_index="TaskOrder/内容索引.md",
+                        file_status="missing",
+                        summary_status="missing",
+                        summary=add_marker(MISSING_MARKER, "missing summary"),
+                        first_seen_at="2026-01-01T00:00:00+00:00",
+                        task_changed_at="2026-01-01T00:00:00+00:00",
+                    ).to_json(),
+                    "TaskOrder/candidate.md": FileRecord(
+                        rel="TaskOrder/candidate.md",
+                        hash="same-hash",
+                        size=1,
+                        mtime_ns=1,
+                        owner_index="TaskOrder/内容索引.md",
+                        summary_status="done",
+                        summary="candidate summary",
+                    ).to_json(),
                 },
                 "indexes": {},
             },
         )
         tasks = build_tasks(root, task_order_state, limit=None)
         assert tasks[0]["source_note"] == "TaskOrder/same-day.md"
+        missing_task = next(task for task in tasks if task["source_note"] == "TaskOrder/missing.md")
+        assert missing_task["high_confidence_move_candidates"] == ["TaskOrder/candidate.md"]
 
         odd_link = "- [Odd](<Odd)/内容索引.md>)（1 篇）：odd summary"
         odd_match = BULLET_RE.match(odd_link)
@@ -1881,6 +2026,11 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     todo_cmd = sub.add_parser("todo")
     todo_cmd.add_argument("--write", action="store_true")
     todo_cmd.add_argument("--limit", type=int, default=None)
+
+    prune_cmd = sub.add_parser("prune-missing")
+    prune_cmd.add_argument("--path", action="append", required=True, help="Confirmed deleted source-note path.")
+    prune_cmd.add_argument("--write", action="store_true")
+    prune_cmd.add_argument("--todo-report", action="store_true")
 
     migrate_cmd = sub.add_parser("migrate")
     migrate_cmd.add_argument("--write", action="store_true")
@@ -1963,6 +2113,31 @@ def main(argv: list[str] | None = None) -> int:
             tasks_path = rel_to_path(root, TASKS_REL)
             tasks_rel = write_tasks_file(root, state_path, tasks_path, limit=args.limit)
             print(f"written: {report_rel}")
+            print(f"tasks_json: {tasks_rel}")
+        return 0
+
+    if args.command == "prune-missing":
+        try:
+            result = prune_missing_entries(root, state_path, set(args.path), write=args.write)
+        except RuntimeError as exc:
+            print(f"error: {exc}", file=sys.stderr)
+            return 2
+        print("content-index prune-missing")
+        print(f"requested: {result['requested']}")
+        print(f"removed: {result['removed']}")
+        print(f"index_updates: {result['index_updates']}")
+        for rel in result["paths"]:
+            print(f"path: {rel}")
+            candidates = result["high_confidence_move_candidates"].get(rel, [])
+            for candidate in candidates:
+                print(f"high_confidence_move_candidate: {rel} -> {candidate}")
+        print(f"written: {'yes' if args.write else 'no'}")
+        if args.write and args.todo_report:
+            todo_path = rel_to_path(root, TODO_REL)
+            tasks_path = rel_to_path(root, TASKS_REL)
+            report_rel = write_todo_report(root, state_path, todo_path, limit=None)
+            tasks_rel = write_tasks_file(root, state_path, tasks_path, limit=None)
+            print(f"todo_report: {report_rel}")
             print(f"tasks_json: {tasks_rel}")
         return 0
 

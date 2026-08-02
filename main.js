@@ -186,10 +186,38 @@ module.exports = class ContentIndexSyncPlugin extends Plugin {
     ).open();
   }
 
+  async confirmMissingDeletedTask(task, dashboard) {
+    if (!task || task.status !== "missing") {
+      new Notice("只能确认移除 INDEX_MISSING 任务。", 5000);
+      return;
+    }
+    const candidates = task.high_confidence_move_candidates || [];
+    const candidateText = candidates.length
+      ? `\n\n检测到高度可信的移动候选：\n${candidates.map((candidate) => `- ${candidate}`).join("\n")}\n\n如果这些候选就是同一篇笔记的新位置，请不要移除索引条目，先处理移动关系。`
+      : "";
+    new ConfirmModal(
+      this.app,
+      "确认源文件已删除",
+      `将从以下内容索引中移除这一条缺失项：\n\n索引：${task.owner_index}\n缺失文件：${task.source_note}\n\n此操作只移除索引条目和运行时状态，不删除任何源文件。${candidateText}`,
+      async () => {
+        const command = `prune-missing --write --todo-report --path ${quoteCommandArg(task.source_note)}`;
+        const ok = await this.runScript(command, {
+          label: "移除单条缺失索引项",
+          showSuccessModal: false,
+          showFailureModal: true
+        });
+        if (ok && dashboard) {
+          dashboard.close();
+          this.showTaskDashboard();
+        }
+      }
+    ).open();
+  }
+
   async runScript(argString, options) {
     if (this.isRunning) {
       new Notice("内容索引任务正在运行。", 4000);
-      return;
+      return false;
     }
 
     let vaultPath;
@@ -197,7 +225,7 @@ module.exports = class ContentIndexSyncPlugin extends Plugin {
       vaultPath = this.getVaultPath();
     } catch (error) {
       new Notice(error.message, 8000);
-      return;
+      return false;
     }
 
     const args = [this.settings.scriptPath, ...splitCommandLine(argString)];
@@ -219,7 +247,7 @@ module.exports = class ContentIndexSyncPlugin extends Plugin {
       if (options.showFailureModal) {
         new OutputModal(this.app, `${options.label}失败`, message).open();
       }
-      return;
+      return false;
     }
     this.isRunning = true;
     this.settings.lastRunAt = new Date().toISOString();
@@ -227,6 +255,7 @@ module.exports = class ContentIndexSyncPlugin extends Plugin {
     await this.saveSettings();
     this.updateStatusBar();
     new Notice(`${options.label}开始。`, 3000);
+    let succeeded = false;
 
     try {
       const result = await spawnProcess(this.settings.pythonCommand, args, vaultPath);
@@ -242,6 +271,7 @@ module.exports = class ContentIndexSyncPlugin extends Plugin {
         if (options.showSuccessModal) {
           new OutputModal(this.app, options.label, output || "完成。").open();
         }
+        succeeded = true;
       } else {
         this.settings.lastStatus = "failed";
         await this.saveSettings();
@@ -262,6 +292,7 @@ module.exports = class ContentIndexSyncPlugin extends Plugin {
       this.isRunning = false;
       this.updateStatusBar();
     }
+    return succeeded;
   }
 
   showTaskDashboard() {
@@ -612,6 +643,13 @@ class TaskDashboardModal extends Modal {
               cls: "content-index-sync-task-path"
             });
           }
+          const moveCandidates = task.high_confidence_move_candidates || [];
+          if (status === "missing" && moveCandidates.length) {
+            row.createEl("div", {
+              text: `高度可信移动候选：${moveCandidates.join("，")}`,
+              cls: "content-index-sync-task-hint"
+            });
+          }
           row.createEl("div", { text: task.action_hint || "", cls: "content-index-sync-task-hint" });
           const buttons = row.createDiv({ cls: "content-index-sync-task-actions" });
           if (task.source_exists) {
@@ -624,6 +662,18 @@ class TaskDashboardModal extends Modal {
             await this.plugin.rememberTask(task);
             await this.plugin.openVaultFile(task.owner_index);
           };
+          if (status === "missing") {
+            for (const candidate of moveCandidates.slice(0, 3)) {
+              buttons.createEl("button", { text: "疑似目标" }).onclick = async () => {
+                await this.plugin.rememberTask(task);
+                await this.plugin.openVaultFile(candidate);
+              };
+            }
+            buttons.createEl("button", { text: "确认已删除" }).onclick = async () => {
+              await this.plugin.rememberTask(task);
+              await this.plugin.confirmMissingDeletedTask(task, this);
+            };
+          }
         }
       }
     }
@@ -658,7 +708,11 @@ class ConfirmModal extends Modal {
     const { contentEl } = this;
     contentEl.empty();
     contentEl.createEl("h2", { text: this.title });
-    contentEl.createEl("p", { text: this.body });
+    const bodyEl = contentEl.createEl(this.body.includes("\n") ? "pre" : "p");
+    bodyEl.setText(this.body);
+    if (bodyEl.tagName === "PRE") {
+      bodyEl.addClass("content-index-sync-output");
+    }
     const actions = contentEl.createDiv({ cls: "content-index-sync-toolbar" });
     actions.createEl("button", { text: "取消" }).onclick = () => this.close();
     const confirm = actions.createEl("button", { text: "确认移除" });
