@@ -44,6 +44,7 @@ KNOWN_MARKERS = (
     MOVED_MARKER,
     PRIVATE_MARKER,
 )
+TASK_STATUSES = {"todo", "review", "missing", "moved", "private"}
 
 TECH_DIR_NAMES = {
     ".git",
@@ -176,6 +177,8 @@ class FileRecord:
     summary: str = TODO_MARKER
     title: str | None = None
     previous_path: str | None = None
+    first_seen_at: str | None = None
+    task_changed_at: str | None = None
     last_seen: str | None = None
 
     def to_json(self) -> dict[str, Any]:
@@ -545,6 +548,28 @@ def add_marker(marker: str, summary: str | None) -> str:
     return f"{marker}：{summary}"
 
 
+def task_time(record: FileRecord) -> str:
+    return record.task_changed_at or record.first_seen_at or record.last_seen or ""
+
+
+def task_time_value(record: FileRecord) -> float:
+    value = task_time(record)
+    if not value:
+        return 0
+    try:
+        parsed = dt.datetime.fromisoformat(value)
+    except ValueError:
+        return 0
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=dt.timezone.utc)
+    return parsed.timestamp()
+
+
+def sort_task_records(records: list[FileRecord]) -> None:
+    records.sort(key=lambda record: (record.summary_status, record.owner_index, record.rel))
+    records.sort(key=task_time_value, reverse=True)
+
+
 def first_entry(entries: dict[str, list[IndexEntry]], rel: str) -> IndexEntry | None:
     values = entries.get(rel)
     return values[0] if values else None
@@ -624,10 +649,12 @@ def build_plan(
     pruned_missing = set(missing_files) if prune_missing else set()
 
     files: dict[str, FileRecord] = {}
+    run_at = now_iso()
     today = today_iso()
     for rel, current in current_files.items():
         old_rel = next((old for old, new in moved_files.items() if new == rel), None)
         old = old_files.get(old_rel or rel, {})
+        old_status = old.get("summary_status")
         existing = first_entry(parsed_note_entries, rel)
         old_existing = first_entry(parsed_note_entries, old_rel) if old_rel else None
         summary = (
@@ -663,6 +690,16 @@ def build_plan(
         elif status == "moved":
             summary = add_marker(MOVED_MARKER, summary)
 
+        first_seen_at = old.get("first_seen_at") or old.get("last_seen") or run_at
+        old_task_changed_at = old.get("task_changed_at") or old.get("last_seen")
+        if status in TASK_STATUSES:
+            if rel in new_files or old_rel or rel in changed_files or old_status != status:
+                task_changed_at = run_at
+            else:
+                task_changed_at = old_task_changed_at or first_seen_at
+        else:
+            task_changed_at = old_task_changed_at
+
         files[rel] = FileRecord(
             rel=rel,
             hash=current.hash,
@@ -674,6 +711,8 @@ def build_plan(
             summary=summary,
             title=title,
             previous_path=old_rel,
+            first_seen_at=first_seen_at,
+            task_changed_at=task_changed_at,
             last_seen=today,
         )
 
@@ -681,9 +720,13 @@ def build_plan(
         if rel in pruned_missing:
             continue
         old = old_files.get(rel, {})
+        old_status = old.get("summary_status")
         existing = first_entry(parsed_note_entries, rel)
         summary = existing.summary if existing else old.get("summary") or TODO_MARKER
         title = existing.title if existing else old.get("title")
+        first_seen_at = old.get("first_seen_at") or old.get("last_seen")
+        old_task_changed_at = old.get("task_changed_at") or old.get("last_seen")
+        task_changed_at = old_task_changed_at if old_status == "missing" and old_task_changed_at else run_at
         files[rel] = FileRecord(
             rel=rel,
             hash=old.get("hash", ""),
@@ -694,6 +737,8 @@ def build_plan(
             summary_status="missing",
             summary=add_marker(MISSING_MARKER, summary),
             title=title,
+            first_seen_at=first_seen_at,
+            task_changed_at=task_changed_at,
             last_seen=old.get("last_seen"),
         )
 
@@ -1304,7 +1349,7 @@ def write_todo_report(root: Path, state_path: Path, todo_path: Path, *, limit: i
         if record.summary_status in {"todo", "review", "missing", "moved", "private"}
         or any(marker in record.summary for marker in KNOWN_MARKERS)
     ]
-    records.sort(key=lambda record: (record.summary_status, record.owner_index, record.rel))
+    sort_task_records(records)
     if limit is not None:
         records = records[:limit]
 
@@ -1385,7 +1430,7 @@ def build_tasks(root: Path, state_path: Path, *, limit: int | None = None) -> li
         if record.summary_status in {"todo", "review", "missing", "moved", "private"}
         or any(marker in record.summary for marker in KNOWN_MARKERS)
     ]
-    records.sort(key=lambda record: (record.summary_status, record.owner_index, record.rel))
+    sort_task_records(records)
     if limit is not None:
         records = records[:limit]
 
@@ -1405,6 +1450,10 @@ def build_tasks(root: Path, state_path: Path, *, limit: int | None = None) -> li
                 "line_hint": hints.get((record.owner_index, record.rel)),
                 "source_exists": source_path.exists(),
                 "previous_path": record.previous_path,
+                "first_seen_at": record.first_seen_at,
+                "task_changed_at": record.task_changed_at,
+                "last_seen": record.last_seen,
+                "task_sort_time": task_time(record),
                 "action_hint": task_action_hint(record),
             }
         )
@@ -1513,6 +1562,9 @@ def run_self_test() -> None:
         write_plan(plan)
         assert (root / "B" / INDEX_FILENAME).exists()
         assert (c / INDEX_FILENAME).exists()
+        text = (c / INDEX_FILENAME).read_text(encoding="utf-8")
+        assert BEGIN_TEMPLATE.format(name="children") in text
+        assert BEGIN_TEMPLATE.format(name="notes") in text
 
         x = root / "X"
         y = root / "Y"
@@ -1590,6 +1642,57 @@ def run_self_test() -> None:
         else:
             raise AssertionError("large_todo_reset guard did not fire")
         assert_safe_to_write(fake_plan, allow_large_todo_reset=True)
+
+        task_order = root / "TaskOrder"
+        task_order.mkdir()
+        (task_order / "old.md").write_text("old task\n", encoding="utf-8")
+        (task_order / "new.md").write_text("new task\n", encoding="utf-8")
+        (task_order / "same-day.md").write_text("same day task\n", encoding="utf-8")
+        task_order_state = state_path.parent / "task-order-state.json"
+        write_json_atomic(
+            task_order_state,
+            {
+                "version": 1,
+                "files": {
+                    "TaskOrder/old.md": FileRecord(
+                        rel="TaskOrder/old.md",
+                        hash="old",
+                        size=1,
+                        mtime_ns=1,
+                        owner_index="TaskOrder/内容索引.md",
+                        summary_status="todo",
+                        summary=TODO_MARKER,
+                        first_seen_at="2026-01-01T00:00:00+00:00",
+                        task_changed_at="2026-01-01T00:00:00+00:00",
+                    ).to_json(),
+                    "TaskOrder/new.md": FileRecord(
+                        rel="TaskOrder/new.md",
+                        hash="new",
+                        size=1,
+                        mtime_ns=1,
+                        owner_index="TaskOrder/内容索引.md",
+                        summary_status="todo",
+                        summary=TODO_MARKER,
+                        first_seen_at="2026-01-02T00:00:00+00:00",
+                        task_changed_at="2026-01-02T00:00:00+00:00",
+                    ).to_json(),
+                    "TaskOrder/same-day.md": FileRecord(
+                        rel="TaskOrder/same-day.md",
+                        hash="same-day",
+                        size=1,
+                        mtime_ns=1,
+                        owner_index="TaskOrder/内容索引.md",
+                        summary_status="todo",
+                        summary=TODO_MARKER,
+                        first_seen_at="2026-01-02",
+                        task_changed_at="2026-01-02T12:00:00+00:00",
+                    ).to_json(),
+                },
+                "indexes": {},
+            },
+        )
+        tasks = build_tasks(root, task_order_state, limit=None)
+        assert tasks[0]["source_note"] == "TaskOrder/same-day.md"
 
         odd_link = "- [Odd](<Odd)/内容索引.md>)（1 篇）：odd summary"
         odd_match = BULLET_RE.match(odd_link)

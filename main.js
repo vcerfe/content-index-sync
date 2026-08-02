@@ -507,7 +507,7 @@ class ContentIndexSyncSettingTab extends PluginSettingTab {
 
     new Setting(containerEl)
       .setName("整理下一个")
-      .setDesc("按上次打开的位置继续跳转下一条待整理任务。")
+      .setDesc("按最新优先的待整理清单和上次打开的位置继续跳转下一条任务。")
       .addButton((button) =>
         button.setButtonText("打开").onClick(() => this.plugin.openNextTask())
       );
@@ -606,6 +606,12 @@ class TaskDashboardModal extends Modal {
             text: `应整理索引：${task.owner_index}${task.line_hint ? `:${task.line_hint}` : ""}`,
             cls: "content-index-sync-task-path"
           });
+          if (task.task_sort_time) {
+            row.createEl("div", {
+              text: `待整理时间：${formatTaskTime(task.task_sort_time)}`,
+              cls: "content-index-sync-task-path"
+            });
+          }
           row.createEl("div", { text: task.action_hint || "", cls: "content-index-sync-task-hint" });
           const buttons = row.createDiv({ cls: "content-index-sync-task-actions" });
           if (task.source_exists) {
@@ -879,6 +885,9 @@ function groupTasks(tasks) {
     }
     groups[status].push(task);
   }
+  for (const groupTasks of Object.values(groups)) {
+    groupTasks.sort(compareTasksByTime);
+  }
   return groups;
 }
 
@@ -897,7 +906,18 @@ function groupTasksByOwnerIndex(tasks) {
     }
     groups.get(ownerIndex).tasks.push(task);
   }
-  return Array.from(groups.values()).sort((a, b) => a.ownerIndex.localeCompare(b.ownerIndex));
+  const ownerGroups = Array.from(groups.values());
+  for (const group of ownerGroups) {
+    group.tasks.sort(compareTasksByTime);
+    group.latestTaskTime = group.tasks.length ? taskSortValue(group.tasks[0]) : 0;
+  }
+  return ownerGroups.sort((a, b) => {
+    const timeDiff = b.latestTaskTime - a.latestTaskTime;
+    if (timeDiff !== 0) {
+      return timeDiff;
+    }
+    return a.ownerIndex.localeCompare(b.ownerIndex);
+  });
 }
 
 function taskKey(task) {
@@ -912,6 +932,31 @@ function taskKey(task) {
   ].join("\u001f");
 }
 
+function taskSortValue(task) {
+  const value = task && (task.task_sort_time || task.task_changed_at || task.first_seen_at || task.last_seen);
+  const parsed = value ? Date.parse(value) : Number.NaN;
+  return Number.isNaN(parsed) ? 0 : parsed;
+}
+
+function compareTasksByTime(a, b) {
+  const timeDiff = taskSortValue(b) - taskSortValue(a);
+  if (timeDiff !== 0) {
+    return timeDiff;
+  }
+  return taskKey(a).localeCompare(taskKey(b));
+}
+
+function formatTaskTime(value) {
+  if (!value) {
+    return "";
+  }
+  const parsed = new Date(value);
+  if (Number.isNaN(parsed.getTime())) {
+    return value;
+  }
+  return parsed.toLocaleString();
+}
+
 function nextTaskIndex(tasks, lastOpenedTaskKey) {
   if (!lastOpenedTaskKey) {
     return 0;
@@ -921,8 +966,7 @@ function nextTaskIndex(tasks, lastOpenedTaskKey) {
   if (exact !== -1) {
     return (exact + 1) % tasks.length;
   }
-  const next = keys.findIndex((key) => key > lastOpenedTaskKey);
-  return next === -1 ? 0 : next;
+  return 0;
 }
 
 function statusLabel(status) {
