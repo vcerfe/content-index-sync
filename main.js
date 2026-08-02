@@ -11,7 +11,6 @@ const DEFAULT_SETTINGS = {
   dailyArgs: "sync --migrate --write --todo-report",
   manualArgs: "sync --migrate --write --todo-report",
   validateArgs: "validate",
-  pruneMissingArgs: "sync --migrate --write --todo-report --prune-missing",
   todoPath: ".obsidian/plugins/content-index-sync/runtime/TODO.md",
   tasksPath: ".obsidian/plugins/content-index-sync/runtime/tasks.json",
   logPath: ".obsidian/plugins/content-index-sync/runtime/obsidian-plugin.log",
@@ -37,7 +36,7 @@ module.exports = class ContentIndexSyncPlugin extends Plugin {
     this.addRibbonIcon("book-open", "打开当前笔记的内容索引", () => this.openCurrentFileIndex());
     this.addRibbonIcon("folder-sync", "同步当前文件夹索引", () => this.syncCurrentFolder());
     this.addRibbonIcon("shield-check", "验证内容索引", () => this.runValidation());
-    this.addRibbonIcon("trash-2", "确认移除缺失索引项", () => this.confirmPruneMissing());
+    this.addRibbonIcon("trash-2", "查看缺失索引项", () => this.confirmPruneMissing());
     this.addRibbonIcon("scroll-text", "打开内容索引日志", () => this.showLog());
 
     this.addCommand({
@@ -172,18 +171,8 @@ module.exports = class ContentIndexSyncPlugin extends Plugin {
   }
 
   async confirmPruneMissing() {
-    new ConfirmModal(
-      this.app,
-      "确认移除缺失索引项",
-      "这个操作会把已经确认不存在的源笔记条目从内容索引和状态中移除。请先确认这些笔记不是误删或刚移动。",
-      async () => {
-        await this.runScript(this.settings.pruneMissingArgs, {
-          label: "移除缺失索引项",
-          showSuccessModal: true,
-          showFailureModal: true
-        });
-      }
-    ).open();
+    new Notice("请在待整理面板中逐条或按缺失目录组确认删除。", 7000);
+    this.showTaskDashboard();
   }
 
   async confirmMissingDeletedTask(task, dashboard) {
@@ -203,6 +192,43 @@ module.exports = class ContentIndexSyncPlugin extends Plugin {
         const command = `prune-missing --write --todo-report --path ${quoteCommandArg(task.source_note)}`;
         const ok = await this.runScript(command, {
           label: "移除单条缺失索引项",
+          showSuccessModal: false,
+          showFailureModal: true
+        });
+        if (ok && dashboard) {
+          dashboard.close();
+          this.showTaskDashboard();
+        }
+      }
+    ).open();
+  }
+
+  async confirmMissingDirectoryDeletedTasks(tasks, dashboard) {
+    const missingTasks = (tasks || []).filter((task) => task && task.status === "missing");
+    if (!missingTasks.length) {
+      new Notice("这一组没有可移除的 INDEX_MISSING 任务。", 5000);
+      return;
+    }
+    const dirLabel = missingDirLabel(missingTasks[0]);
+    const paths = missingTasks.map((task) => task.source_note);
+    const withCandidates = missingTasks.filter((task) => (task.high_confidence_move_candidates || []).length);
+    const candidatePreview = withCandidates
+      .slice(0, 12)
+      .map((task) => `- ${task.source_note} -> ${(task.high_confidence_move_candidates || []).join("，")}`)
+      .join("\n");
+    const candidateText = withCandidates.length
+      ? `\n\n其中 ${withCandidates.length} 条存在高度可信的移动候选：\n${candidatePreview}${withCandidates.length > 12 ? `\n- ... 还有 ${withCandidates.length - 12} 条` : ""}\n\n如果这些候选就是同一批笔记的新位置，请不要确认整组已删除。`
+      : "";
+    const pathPreview = paths.slice(0, 20).map((rel) => `- ${rel}`).join("\n");
+    new ConfirmModal(
+      this.app,
+      "确认缺失目录组已删除",
+      `将从内容索引中移除整个缺失目录组：\n\n缺失目录：${dirLabel}\n缺失文件：${paths.length} 条\n\n${pathPreview}${paths.length > 20 ? `\n- ... 还有 ${paths.length - 20} 条` : ""}\n\n此操作只移除索引条目和运行时状态，不删除任何源文件。${candidateText}`,
+      async () => {
+        const pathArgs = paths.map((rel) => `--path ${quoteCommandArg(rel)}`).join(" ");
+        const command = `prune-missing --write --todo-report ${pathArgs}`;
+        const ok = await this.runScript(command, {
+          label: "移除缺失目录组索引项",
           showSuccessModal: false,
           showFailureModal: true
         });
@@ -626,56 +652,93 @@ class TaskDashboardModal extends Modal {
           continue;
         }
         details.createEl("h3", { text: `${statusLabel(status)}（${tasks.length}）` });
+        if (status === "missing") {
+          this.renderMissingGroups(details, tasks, detailsList);
+          continue;
+        }
         for (const task of tasks) {
-          const row = details.createDiv({ cls: `content-index-sync-task content-index-sync-task-${status}` });
-          row.createEl("div", { text: task.title || task.source_note, cls: "content-index-sync-task-title" });
-          row.createEl("div", {
-            text: `源笔记：${task.source_note}`,
-            cls: "content-index-sync-task-path"
-          });
-          row.createEl("div", {
-            text: `应整理索引：${task.owner_index}${task.line_hint ? `:${task.line_hint}` : ""}`,
-            cls: "content-index-sync-task-path"
-          });
-          if (task.task_sort_time) {
-            row.createEl("div", {
-              text: `待整理时间：${formatTaskTime(task.task_sort_time)}`,
-              cls: "content-index-sync-task-path"
-            });
-          }
-          const moveCandidates = task.high_confidence_move_candidates || [];
-          if (status === "missing" && moveCandidates.length) {
-            row.createEl("div", {
-              text: `高度可信移动候选：${moveCandidates.join("，")}`,
-              cls: "content-index-sync-task-hint"
-            });
-          }
-          row.createEl("div", { text: task.action_hint || "", cls: "content-index-sync-task-hint" });
-          const buttons = row.createDiv({ cls: "content-index-sync-task-actions" });
-          if (task.source_exists) {
-            buttons.createEl("button", { text: "源笔记" }).onclick = async () => {
-              await this.plugin.rememberTask(task);
-              await this.plugin.openVaultFile(task.source_note);
-            };
-          }
-          buttons.createEl("button", { text: "索引" }).onclick = async () => {
-            await this.plugin.rememberTask(task);
-            await this.plugin.openVaultFile(task.owner_index);
-          };
-          if (status === "missing") {
-            for (const candidate of moveCandidates.slice(0, 3)) {
-              buttons.createEl("button", { text: "疑似目标" }).onclick = async () => {
-                await this.plugin.rememberTask(task);
-                await this.plugin.openVaultFile(candidate);
-              };
-            }
-            buttons.createEl("button", { text: "确认已删除" }).onclick = async () => {
-              await this.plugin.rememberTask(task);
-              await this.plugin.confirmMissingDeletedTask(task, this);
-            };
-          }
+          this.renderTaskRow(details, task, status);
         }
       }
+    }
+  }
+
+  renderMissingGroups(container, tasks, detailsList) {
+    for (const group of groupMissingTasksByDirectory(tasks)) {
+      const details = container.createEl("details", { cls: "content-index-sync-missing-group" });
+      detailsList.push(details);
+      const summary = details.createEl("summary", { cls: "content-index-sync-index-summary" });
+      summary.createEl("span", { text: `缺失目录：${group.dirLabel} `, cls: "content-index-sync-index-folder" });
+      summary.createEl("span", { text: `(${group.tasks.length}) `, cls: "content-index-sync-index-count" });
+      if (group.candidateCount) {
+        summary.createEl("span", {
+          text: `疑似移动 ${group.candidateCount}`,
+          cls: "content-index-sync-index-statuses"
+        });
+      }
+
+      details.createEl("div", {
+        text: `该组按缺失文件原所属目录聚合，适合处理整个文件夹被删除或改名后的旧路径。`,
+        cls: "content-index-sync-task-hint"
+      });
+      const actions = details.createDiv({ cls: "content-index-sync-task-actions" });
+      actions.createEl("button", { text: "确认整组已删除" }).onclick = async () => {
+        await this.plugin.confirmMissingDirectoryDeletedTasks(group.tasks, this);
+      };
+
+      for (const task of group.tasks) {
+        this.renderTaskRow(details, task, "missing");
+      }
+    }
+  }
+
+  renderTaskRow(container, task, status) {
+    const row = container.createDiv({ cls: `content-index-sync-task content-index-sync-task-${status}` });
+    row.createEl("div", { text: task.title || task.source_note, cls: "content-index-sync-task-title" });
+    row.createEl("div", {
+      text: `源笔记：${task.source_note}`,
+      cls: "content-index-sync-task-path"
+    });
+    row.createEl("div", {
+      text: `应整理索引：${task.owner_index}${task.line_hint ? `:${task.line_hint}` : ""}`,
+      cls: "content-index-sync-task-path"
+    });
+    if (task.task_sort_time) {
+      row.createEl("div", {
+        text: `待整理时间：${formatTaskTime(task.task_sort_time)}`,
+        cls: "content-index-sync-task-path"
+      });
+    }
+    const moveCandidates = task.high_confidence_move_candidates || [];
+    if (status === "missing" && moveCandidates.length) {
+      row.createEl("div", {
+        text: `高度可信移动候选：${moveCandidates.join("，")}`,
+        cls: "content-index-sync-task-hint"
+      });
+    }
+    row.createEl("div", { text: task.action_hint || "", cls: "content-index-sync-task-hint" });
+    const buttons = row.createDiv({ cls: "content-index-sync-task-actions" });
+    if (task.source_exists) {
+      buttons.createEl("button", { text: "源笔记" }).onclick = async () => {
+        await this.plugin.rememberTask(task);
+        await this.plugin.openVaultFile(task.source_note);
+      };
+    }
+    buttons.createEl("button", { text: "索引" }).onclick = async () => {
+      await this.plugin.rememberTask(task);
+      await this.plugin.openVaultFile(task.owner_index);
+    };
+    if (status === "missing") {
+      for (const candidate of moveCandidates.slice(0, 3)) {
+        buttons.createEl("button", { text: "疑似目标" }).onclick = async () => {
+          await this.plugin.rememberTask(task);
+          await this.plugin.openVaultFile(candidate);
+        };
+      }
+      buttons.createEl("button", { text: "确认已删除" }).onclick = async () => {
+        await this.plugin.rememberTask(task);
+        await this.plugin.confirmMissingDeletedTask(task, this);
+      };
     }
   }
 }
@@ -972,6 +1035,41 @@ function groupTasksByOwnerIndex(tasks) {
     }
     return a.ownerIndex.localeCompare(b.ownerIndex);
   });
+}
+
+function groupMissingTasksByDirectory(tasks) {
+  const groups = new Map();
+  for (const task of tasks) {
+    const dir = missingDirLabel(task);
+    if (!groups.has(dir)) {
+      groups.set(dir, {
+        dirLabel: dir,
+        tasks: [],
+        candidateCount: 0,
+        latestTaskTime: 0
+      });
+    }
+    const group = groups.get(dir);
+    group.tasks.push(task);
+    group.candidateCount += (task.high_confidence_move_candidates || []).length ? 1 : 0;
+  }
+  const missingGroups = Array.from(groups.values());
+  for (const group of missingGroups) {
+    group.tasks.sort(compareTasksByTime);
+    group.latestTaskTime = group.tasks.length ? taskSortValue(group.tasks[0]) : 0;
+  }
+  return missingGroups.sort((a, b) => {
+    const timeDiff = b.latestTaskTime - a.latestTaskTime;
+    if (timeDiff !== 0) {
+      return timeDiff;
+    }
+    return a.dirLabel.localeCompare(b.dirLabel);
+  });
+}
+
+function missingDirLabel(task) {
+  const dir = task && (task.missing_dir || parentPath(task.source_note || ""));
+  return dir || "仓库根目录";
 }
 
 function taskKey(task) {

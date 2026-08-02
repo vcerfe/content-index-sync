@@ -17,6 +17,12 @@
   padding: 10px 0;
 }
 
+.content-index-sync-missing-group {
+  border-left: 3px solid var(--background-modifier-border);
+  margin: 8px 0 10px;
+  padding-left: 10px;
+}
+
 .content-index-sync-index-summary {
   cursor: pointer;
   line-height: 1.45;

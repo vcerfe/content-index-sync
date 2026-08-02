@@ -1489,6 +1489,7 @@ def build_tasks(root: Path, state_path: Path, *, limit: int | None = None) -> li
                 "status": record.summary_status,
                 "reason": task_reason(record),
                 "source_note": record.rel,
+                "missing_dir": parent_rel(record.rel) if record.summary_status == "missing" else None,
                 "owner_index": record.owner_index,
                 "title": record.title or PurePosixPath(record.rel).stem,
                 "summary": record.summary,
@@ -1952,6 +1953,7 @@ def run_self_test() -> None:
         tasks = build_tasks(root, task_order_state, limit=None)
         assert tasks[0]["source_note"] == "TaskOrder/same-day.md"
         missing_task = next(task for task in tasks if task["source_note"] == "TaskOrder/missing.md")
+        assert missing_task["missing_dir"] == "TaskOrder"
         assert missing_task["high_confidence_move_candidates"] == ["TaskOrder/candidate.md"]
 
         odd_link = "- [Odd](<Odd)/内容索引.md>)（1 篇）：odd summary"
