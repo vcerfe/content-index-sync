@@ -1,7 +1,9 @@
-const { Modal, Notice, Plugin, PluginSettingTab, Setting } = require("obsidian");
+const { ItemView, Modal, Notice, Plugin, PluginSettingTab, Setting } = require("obsidian");
 const { spawn } = require("child_process");
 const fs = require("fs");
 const path = require("path");
+
+const VIEW_TYPE_CONTENT_INDEX_TASKS = "content-index-sync-tasks";
 
 const DEFAULT_SETTINGS = {
   pythonCommand: "python",
@@ -28,6 +30,8 @@ module.exports = class ContentIndexSyncPlugin extends Plugin {
     this.isRunning = false;
     this.statusBarItem = this.addStatusBarItem();
     this.updateStatusBar();
+
+    this.registerView(VIEW_TYPE_CONTENT_INDEX_TASKS, (leaf) => new TaskDashboardView(leaf, this));
 
     this.addRibbonIcon("refresh-cw", "同步内容索引", () => this.runManualSync());
     this.addRibbonIcon("clipboard-list", "查看待整理索引", () => this.showTaskDashboard());
@@ -94,6 +98,7 @@ module.exports = class ContentIndexSyncPlugin extends Plugin {
 
   onunload() {
     this.isRunning = false;
+    this.app.workspace.detachLeavesOfType(VIEW_TYPE_CONTENT_INDEX_TASKS);
   }
 
   async loadSettings() {
@@ -321,13 +326,28 @@ module.exports = class ContentIndexSyncPlugin extends Plugin {
     return succeeded;
   }
 
-  showTaskDashboard() {
+  async showTaskDashboard() {
     const tasks = this.loadTasks();
     if (!tasks) {
       new Notice("待整理任务还没有生成。请先同步内容索引。", 6000);
       return;
     }
-    new TaskDashboardModal(this.app, this, tasks).open();
+    await this.activateTaskDashboard(tasks);
+  }
+
+  async activateTaskDashboard(tasks) {
+    let leaf = this.app.workspace.getLeavesOfType(VIEW_TYPE_CONTENT_INDEX_TASKS)[0];
+    if (!leaf) {
+      leaf = this.app.workspace.getRightLeaf(false);
+      await leaf.setViewState({
+        type: VIEW_TYPE_CONTENT_INDEX_TASKS,
+        active: true
+      });
+    }
+    if (leaf.view && typeof leaf.view.setPayload === "function") {
+      leaf.view.setPayload(tasks);
+    }
+    await this.app.workspace.revealLeaf(leaf);
   }
 
   async openNextTask() {
@@ -585,16 +605,50 @@ class ContentIndexSyncSettingTab extends PluginSettingTab {
   }
 }
 
-class TaskDashboardModal extends Modal {
-  constructor(app, plugin, payload) {
-    super(app);
+class TaskDashboardView extends ItemView {
+  constructor(leaf, plugin) {
+    super(leaf);
     this.plugin = plugin;
+    this.payload = null;
+  }
+
+  getViewType() {
+    return VIEW_TYPE_CONTENT_INDEX_TASKS;
+  }
+
+  getDisplayText() {
+    return "内容索引待整理";
+  }
+
+  getIcon() {
+    return "clipboard-list";
+  }
+
+  close() {
+    this.leaf.detach();
+  }
+
+  setPayload(payload) {
     this.payload = payload;
+    this.render();
   }
 
   onOpen() {
-    const { contentEl } = this;
+    this.render();
+  }
+
+  render() {
+    const contentEl = this.containerEl.children[1];
+    if (!contentEl) {
+      return;
+    }
     contentEl.empty();
+    this.payload = this.payload || this.plugin.loadTasks();
+    if (!this.payload) {
+      contentEl.createEl("h2", { text: "内容索引待整理" });
+      contentEl.createEl("p", { text: "待整理任务还没有生成。请先同步内容索引。" });
+      return;
+    }
     contentEl.createEl("h2", { text: "内容索引待整理" });
     contentEl.createEl("p", {
       text: `共 ${this.payload.task_count || 0} 项，生成时间：${this.payload.generated_at || "未知"}`
