@@ -35,6 +35,7 @@ REVIEW_MARKER = "INDEX_REVIEW"
 MISSING_MARKER = "INDEX_MISSING"
 MOVED_MARKER = "INDEX_MOVED?"
 PRIVATE_MARKER = "INDEX_PRIVATE"
+MAX_INDEX_ENTRIES = 4
 LARGE_TODO_RESET_LIMIT = 25
 LARGE_TODO_RESET_RATIO = 0.1
 KNOWN_MARKERS = (
@@ -198,6 +199,15 @@ class IndexEntry:
 
 
 @dataclasses.dataclass
+class IndexTopology:
+    selected_indexes: set[str]
+    owner_by_note: dict[str, str]
+    children_by_index: dict[str, list[str]]
+    meta_by_index: dict[str, dict[str, Any]]
+    candidates: set[str]
+
+
+@dataclasses.dataclass
 class Plan:
     root: Path
     state_path: Path
@@ -217,6 +227,7 @@ class Plan:
     index_text_updates: dict[str, str]
     index_creates: set[str]
     warnings: list[str]
+    index_candidates: set[str] = dataclasses.field(default_factory=set)
 
 
 def now_iso() -> str:
@@ -258,10 +269,6 @@ def index_rel_for_dir(dir_rel: str) -> str:
 
 def dir_rel_for_index(index_rel: str) -> str:
     return parent_rel(index_rel)
-
-
-def owner_index_for_note(note_rel: str) -> str:
-    return index_rel_for_dir(parent_rel(note_rel))
 
 
 def is_reparse_or_symlink(path: Path) -> bool:
@@ -420,7 +427,7 @@ def collect_current_files(
             hash=digest,
             size=st.st_size,
             mtime_ns=st.st_mtime_ns,
-            owner_index=owner_index_for_note(rel),
+            owner_index="",
             last_seen=today_iso(),
         )
     return records
@@ -443,6 +450,118 @@ def collect_index_paths(
         if path.name == INDEX_FILENAME:
             paths.add(path_to_rel(root, path))
     return paths
+
+
+def collect_note_paths(
+    root: Path,
+    *,
+    include_gitignored: bool,
+) -> set[str]:
+    gitignore = GitignoreMatcher.from_file(root / ".gitignore")
+    return {
+        path_to_rel(root, path)
+        for path in iter_markdown_files(
+            root,
+            include_indexes=False,
+            include_gitignored=include_gitignored,
+            gitignore=gitignore,
+        )
+    }
+
+
+def ancestor_dirs(dir_rel: str) -> Iterable[str]:
+    current = normalize_rel_string(dir_rel)
+    while True:
+        yield current
+        if not current:
+            return
+        current = parent_rel(current)
+
+
+def build_index_topology(
+    note_paths: set[str],
+    actual_index_paths: set[str],
+    *,
+    max_entries: int = MAX_INDEX_ENTRIES,
+) -> IndexTopology:
+    if max_entries < 1:
+        raise ValueError("max_entries must be at least 1")
+
+    direct_notes_by_dir: dict[str, list[str]] = {}
+    content_dirs = {""}
+    for note_rel in sorted(note_paths):
+        dir_rel = parent_rel(note_rel)
+        direct_notes_by_dir.setdefault(dir_rel, []).append(note_rel)
+        content_dirs.update(ancestor_dirs(dir_rel))
+    for index_rel in sorted(actual_index_paths):
+        content_dirs.update(ancestor_dirs(dir_rel_for_index(index_rel)))
+
+    children_by_dir: dict[str, list[str]] = {dir_rel: [] for dir_rel in content_dirs}
+    for dir_rel in sorted(content_dirs):
+        if dir_rel:
+            children_by_dir.setdefault(parent_rel(dir_rel), []).append(dir_rel)
+
+    selected_indexes: set[str] = set()
+    owner_by_note: dict[str, str] = {}
+    children_by_index: dict[str, list[str]] = {}
+    meta_by_index: dict[str, dict[str, Any]] = {}
+    frontier_notes: dict[str, list[str]] = {}
+    frontier_indexes: dict[str, list[str]] = {}
+
+    ordered_dirs = sorted(
+        content_dirs,
+        key=lambda value: (-len(PurePosixPath(value).parts), value.casefold(), value),
+    )
+    for dir_rel in ordered_dirs:
+        loose_notes = list(direct_notes_by_dir.get(dir_rel, []))
+        child_indexes: list[str] = []
+        for child_dir in children_by_dir.get(dir_rel, []):
+            loose_notes.extend(frontier_notes[child_dir])
+            child_indexes.extend(frontier_indexes[child_dir])
+
+        loose_notes = sorted(set(loose_notes), key=sort_key)
+        child_indexes = sorted(set(child_indexes), key=sort_key)
+        index_rel = index_rel_for_dir(dir_rel)
+        projected_entry_count = len(loose_notes) + len(child_indexes)
+        is_existing = index_rel in actual_index_paths
+        is_root = not dir_rel
+        should_select = is_root or is_existing or projected_entry_count > max_entries
+
+        if not should_select:
+            frontier_notes[dir_rel] = loose_notes
+            frontier_indexes[dir_rel] = child_indexes
+            continue
+
+        reason = "root" if is_root else "existing" if is_existing else "entry_limit_exceeded"
+        selected_indexes.add(index_rel)
+        children_by_index[index_rel] = child_indexes
+        for note_rel in loose_notes:
+            owner_by_note[note_rel] = index_rel
+        meta_by_index[index_rel] = {
+            "scope": dir_rel,
+            "owner_kind": "parent" if child_indexes else "leaf",
+            "managed_blocks": ["children", "notes"],
+            "direct_note_count": len(direct_notes_by_dir.get(dir_rel, [])),
+            "managed_note_count": len(loose_notes),
+            "child_count": len(child_indexes),
+            "projected_entry_count": projected_entry_count,
+            "selection_reason": reason,
+            "children": child_indexes,
+        }
+        frontier_notes[dir_rel] = []
+        frontier_indexes[dir_rel] = [index_rel]
+
+    if set(owner_by_note) != note_paths:
+        missing = sorted(note_paths - set(owner_by_note))
+        raise RuntimeError(f"topology left notes without an owner: {missing[:5]}")
+
+    return IndexTopology(
+        selected_indexes=selected_indexes,
+        owner_by_note=owner_by_note,
+        children_by_index=children_by_index,
+        meta_by_index=meta_by_index,
+        candidates=selected_indexes - actual_index_paths,
+    )
 
 
 def strip_link_wrapper(link: str) -> str:
@@ -622,9 +741,10 @@ def build_plan(
 ) -> Plan:
     old_state = load_state(state_path)
     old_files: dict[str, Any] = old_state.get("files", {})
+    all_note_paths = collect_note_paths(root, include_gitignored=include_gitignored)
+    actual_index_paths = collect_index_paths(root, "", include_gitignored)
+    topology = build_index_topology(all_note_paths, actual_index_paths)
     current_files = collect_current_files(root, old_state, scope_rel, include_gitignored)
-    actual_index_paths = collect_index_paths(root, scope_rel, include_gitignored)
-    index_paths = set(actual_index_paths)
     parsed_note_entries, parsed_child_entries = parse_all_index_entries(root, actual_index_paths)
     current_paths = set(current_files)
     indexed_current = set(parsed_note_entries) & current_paths
@@ -707,7 +827,7 @@ def build_plan(
             hash=current.hash,
             size=current.size,
             mtime_ns=current.mtime_ns,
-            owner_index=owner_index_for_note(rel),
+            owner_index=topology.owner_by_note[rel],
             file_status="present",
             summary_status=status,
             summary=summary,
@@ -734,7 +854,7 @@ def build_plan(
             hash=old.get("hash", ""),
             size=int(old.get("size", 0) or 0),
             mtime_ns=int(old.get("mtime_ns", 0) or 0),
-            owner_index=old.get("owner_index") or owner_index_for_note(rel),
+            owner_index=existing.index_rel if existing else old.get("owner_index") or INDEX_FILENAME,
             file_status="missing",
             summary_status="missing",
             summary=add_marker(MISSING_MARKER, summary),
@@ -744,13 +864,14 @@ def build_plan(
             last_seen=old.get("last_seen"),
         )
 
-    indexes = build_index_state(files)
+    indexes = build_index_state(files, topology)
     pruned_missing_by_index: dict[str, set[str]] = {}
     for rel in pruned_missing:
         old = old_files.get(rel, {})
-        owner = old.get("owner_index") or owner_index_for_note(rel)
+        existing = first_entry(parsed_note_entries, rel)
+        owner = existing.index_rel if existing else old.get("owner_index") or INDEX_FILENAME
         pruned_missing_by_index.setdefault(owner, set()).add(rel)
-        if owner in index_paths:
+        if owner in indexes:
             indexes.setdefault(
                 owner,
                 {
@@ -762,9 +883,14 @@ def build_plan(
                     "children": [],
                 },
             )
-    writable_index_paths = set(index_paths)
+    writable_index_paths = {
+        rel for rel in actual_index_paths if index_is_under_scope(rel, scope_rel)
+    }
+    index_candidates = {
+        rel for rel in topology.candidates if index_is_under_scope(rel, scope_rel)
+    }
     if create_indexes:
-        writable_index_paths |= {rel for rel in indexes if index_is_under_scope(rel, scope_rel)}
+        writable_index_paths |= index_candidates
     index_text_updates, index_creates, warnings = build_index_updates(
         root,
         files,
@@ -775,6 +901,7 @@ def build_plan(
         migrate=migrate,
         create_indexes=create_indexes,
         pruned_missing_by_index=pruned_missing_by_index,
+        selected_index_paths=topology.selected_indexes,
     )
 
     return Plan(
@@ -796,45 +923,18 @@ def build_plan(
         index_text_updates=index_text_updates,
         index_creates=index_creates,
         warnings=warnings,
+        index_candidates=index_candidates,
     )
 
 
-def build_index_state(files: dict[str, FileRecord]) -> dict[str, dict[str, Any]]:
-    present_dirs = {parent_rel(rel) for rel, record in files.items() if record.file_status == "present"}
-    content_dirs = set(present_dirs)
-    for dir_rel in list(present_dirs):
-        current = dir_rel
-        while current:
-            current = parent_rel(current)
-            content_dirs.add(current)
-    content_dirs.add("")
-
-    children_by_dir: dict[str, set[str]] = {dir_rel: set() for dir_rel in content_dirs}
-    for dir_rel in content_dirs:
-        if not dir_rel:
-            continue
-        parent = parent_rel(dir_rel)
-        children_by_dir.setdefault(parent, set()).add(dir_rel)
-
-    direct_notes_by_dir: dict[str, int] = {}
-    for record in files.values():
-        if record.file_status == "missing":
-            continue
-        direct_notes_by_dir[parent_rel(record.rel)] = direct_notes_by_dir.get(parent_rel(record.rel), 0) + 1
-
-    indexes: dict[str, dict[str, Any]] = {}
-    for dir_rel in sorted(content_dirs):
-        index_rel = index_rel_for_dir(dir_rel)
-        children = sorted(children_by_dir.get(dir_rel, set()))
-        owner_kind = "parent" if children else "leaf"
-        indexes[index_rel] = {
-            "scope": dir_rel,
-            "owner_kind": owner_kind,
-            "managed_blocks": ["children", "notes"],
-            "direct_note_count": direct_notes_by_dir.get(dir_rel, 0),
-            "child_count": len(children),
-            "children": [index_rel_for_dir(child) for child in children],
-        }
+def build_index_state(
+    files: dict[str, FileRecord],
+    topology: IndexTopology,
+) -> dict[str, dict[str, Any]]:
+    indexes = {
+        index_rel: dict(meta)
+        for index_rel, meta in topology.meta_by_index.items()
+    }
     for record in files.values():
         indexes.setdefault(
             record.owner_index,
@@ -861,6 +961,7 @@ def build_index_updates(
     migrate: bool,
     create_indexes: bool,
     pruned_missing_by_index: dict[str, set[str]],
+    selected_index_paths: set[str],
 ) -> tuple[dict[str, str], set[str], list[str]]:
     files_by_index: dict[str, list[FileRecord]] = {}
     for record in files.values():
@@ -895,7 +996,16 @@ def build_index_updates(
             text = migrate_index_text(text)
 
         for block_name, desired_text in (
-            ("children", render_children_block(root, index_rel, children, parsed_child_entries)),
+            (
+                "children",
+                render_children_block(
+                    root,
+                    index_rel,
+                    children,
+                    parsed_child_entries,
+                    selected_index_paths=selected_index_paths,
+                ),
+            ),
             ("notes", render_notes_block(index_rel, notes, parsed_note_entries)),
         ):
             if has_block(text, block_name):
@@ -1009,6 +1119,8 @@ def render_children_block(
     index_rel: str,
     child_index_rels: list[str],
     parsed_child_entries: dict[str, list[IndexEntry]],
+    *,
+    selected_index_paths: set[str] | None = None,
 ) -> str:
     lines = []
     existing_order = order_from_entry_list(entries_in_index(parsed_child_entries, index_rel))
@@ -1016,7 +1128,10 @@ def render_children_block(
     for entry in entries_in_index(parsed_child_entries, index_rel):
         if entry.target_rel in existing_targets:
             continue
-        if rel_to_path(root, entry.target_rel).exists():
+        if (
+            rel_to_path(root, entry.target_rel).exists()
+            and (selected_index_paths is None or entry.target_rel not in selected_index_paths)
+        ):
             child_index_rels.append(entry.target_rel)
             existing_targets.add(entry.target_rel)
     child_index_rels = sort_targets_with_existing_order(child_index_rels, existing_order)
@@ -1192,7 +1307,7 @@ def state_from_plan(plan: Plan) -> dict[str, Any]:
         indexes = {rel: old_indexes[rel] for rel in sorted(old_indexes)}
 
     return {
-        "version": 1,
+        "version": 2,
         "generated_at": now_iso(),
         "state_path": path_to_rel(plan.root, plan.state_path),
         "files": files,
@@ -1272,6 +1387,7 @@ def summarize_plan(plan: Plan) -> dict[str, int]:
         "pruned_missing": len(plan.pruned_missing),
         "index_updates": len(plan.index_text_updates),
         "index_creates": len(plan.index_creates),
+        "index_candidates": len(plan.index_candidates),
         "warnings": len(plan.warnings),
         "todo": sum(1 for record in plan.files.values() if record.summary_status == "todo"),
         "review": sum(1 for record in plan.files.values() if record.summary_status == "review"),
@@ -1295,6 +1411,7 @@ def print_plan_summary(plan: Plan, *, show_paths: bool = False) -> None:
             for old, new in sorted(plan.moved_files.items()):
                 print(f"  {old} -> {new}")
         print_path_group("index updates", sorted(plan.index_text_updates))
+        print_path_group("index candidates", sorted(plan.index_candidates))
     if plan.warnings:
         print("warnings:")
         for warning in plan.warnings[:50]:
@@ -1321,22 +1438,55 @@ def validate(
 ) -> dict[str, Any]:
     old_state = load_state(root / STATE_REL)
     current_files = collect_current_files(root, old_state, scope_rel, include_gitignored)
-    index_paths = collect_index_paths(root, scope_rel, include_gitignored)
+    all_note_paths = collect_note_paths(root, include_gitignored=include_gitignored)
+    index_paths = collect_index_paths(root, "", include_gitignored)
+    topology = build_index_topology(all_note_paths, index_paths)
     note_entries, child_entries = parse_all_index_entries(root, index_paths)
     current_paths = set(current_files)
-    planned_index_paths = set(build_index_state(current_files).keys())
 
     coverage_missing = sorted(rel for rel in current_paths if rel not in note_entries)
     duplicate_coverage = sorted(rel for rel in current_paths if len(note_entries.get(rel, [])) > 1)
+    misplaced_coverage = sorted(
+        rel
+        for rel in current_paths
+        if len(note_entries.get(rel, [])) == 1
+        and note_entries[rel][0].index_rel != topology.owner_by_note[rel]
+    )
     broken_note_links = sorted(
         rel for rel in note_entries if rel not in current_paths and not rel_to_path(root, rel).exists()
     )
     broken_child_links = sorted(
         rel for rel in child_entries if not rel_to_path(root, rel).exists()
     )
+    expected_parent_by_child = {
+        child_rel: parent_index_rel
+        for parent_index_rel, children in topology.children_by_index.items()
+        for child_rel in children
+    }
+    relevant_children = {
+        child_rel
+        for child_rel, parent_index_rel in expected_parent_by_child.items()
+        if index_is_under_scope(child_rel, scope_rel)
+        or index_is_under_scope(parent_index_rel, scope_rel)
+    }
+    child_coverage_missing = sorted(
+        child_rel for child_rel in relevant_children if child_rel not in child_entries
+    )
+    duplicate_child_coverage = sorted(
+        child_rel for child_rel in relevant_children if len(child_entries.get(child_rel, [])) > 1
+    )
+    misplaced_child_coverage = sorted(
+        child_rel
+        for child_rel in relevant_children
+        if len(child_entries.get(child_rel, [])) == 1
+        and child_entries[child_rel][0].index_rel != expected_parent_by_child[child_rel]
+    )
+    index_candidates = sorted(
+        rel for rel in topology.candidates if index_is_under_scope(rel, scope_rel)
+    )
     marker_missing = []
     for index_rel in sorted(index_paths):
-        if index_rel not in planned_index_paths:
+        if not index_is_under_scope(index_rel, scope_rel):
             continue
         text = rel_to_path(root, index_rel).read_text(encoding="utf-8", errors="replace")
         missing = [name for name in ("children", "notes") if not has_block(text, name)]
@@ -1346,8 +1496,14 @@ def validate(
     return {
         "source_notes": len(current_paths),
         "indexes": len(index_paths),
+        "planned_indexes": len(topology.selected_indexes),
+        "index_candidates": index_candidates,
         "coverage_missing": coverage_missing,
         "duplicate_coverage": duplicate_coverage,
+        "misplaced_coverage": misplaced_coverage,
+        "child_coverage_missing": child_coverage_missing,
+        "duplicate_child_coverage": duplicate_child_coverage,
+        "misplaced_child_coverage": misplaced_child_coverage,
         "broken_note_links": broken_note_links,
         "broken_child_links": broken_child_links,
         "marker_missing": marker_missing,
@@ -1358,9 +1514,15 @@ def print_validation(result: dict[str, Any], *, show_paths: bool = False) -> Non
     print("content-index validate")
     print(f"source_notes: {result['source_notes']}")
     print(f"indexes: {result['indexes']}")
+    print(f"planned_indexes: {result['planned_indexes']}")
     for key in (
+        "index_candidates",
         "coverage_missing",
         "duplicate_coverage",
+        "misplaced_coverage",
+        "child_coverage_missing",
+        "duplicate_child_coverage",
+        "misplaced_child_coverage",
         "broken_note_links",
         "broken_child_links",
         "marker_missing",
@@ -1636,6 +1798,35 @@ def run_self_test() -> None:
             "/.obsidian/plugins/content-index-sync/runtime/\n",
             encoding="utf-8",
         )
+
+        four_deep_notes = {f"Deep/C/n{idx}.md" for idx in range(4)}
+        topology = build_index_topology(four_deep_notes, set())
+        assert topology.selected_indexes == {INDEX_FILENAME}
+        assert set(topology.owner_by_note.values()) == {INDEX_FILENAME}
+
+        five_deep_notes = four_deep_notes | {"Deep/C/n4.md"}
+        topology = build_index_topology(five_deep_notes, set())
+        assert topology.selected_indexes == {INDEX_FILENAME, "Deep/C/内容索引.md"}
+        assert "Deep/内容索引.md" not in topology.selected_indexes
+        assert set(topology.owner_by_note.values()) == {"Deep/C/内容索引.md"}
+        assert topology.children_by_index[INDEX_FILENAME] == ["Deep/C/内容索引.md"]
+
+        topology = build_index_topology(
+            {"Low/only.md"},
+            {"Low/内容索引.md"},
+        )
+        assert "Low/内容索引.md" in topology.selected_indexes
+        assert topology.owner_by_note["Low/only.md"] == "Low/内容索引.md"
+        assert topology.meta_by_index["Low/内容索引.md"]["selection_reason"] == "existing"
+
+        parent_load_notes = {f"Parent/n{idx}.md" for idx in range(4)} | {"Parent/Child/c.md"}
+        topology = build_index_topology(
+            parent_load_notes,
+            {"Parent/Child/内容索引.md"},
+        )
+        assert "Parent/内容索引.md" in topology.candidates
+        assert topology.meta_by_index["Parent/内容索引.md"]["projected_entry_count"] == 5
+        assert topology.children_by_index["Parent/内容索引.md"] == ["Parent/Child/内容索引.md"]
         a = root / "A"
         a.mkdir()
         (a / "old.md").write_text("first\n", encoding="utf-8")
@@ -1714,11 +1905,23 @@ def run_self_test() -> None:
         (c / "c.md").write_text("c\n", encoding="utf-8")
         plan = build_plan(root, state_path, migrate=True)
         write_plan(plan)
-        assert (root / "B" / INDEX_FILENAME).exists()
+        assert not (root / "B" / INDEX_FILENAME).exists()
+        assert not (c / INDEX_FILENAME).exists()
+        assert plan.files["B/C/c.md"].owner_index == INDEX_FILENAME
+
+        for idx in range(2, 6):
+            (c / f"c{idx}.md").write_text(f"c{idx}\n", encoding="utf-8")
+        plan = build_plan(root, state_path, migrate=True)
+        write_plan(plan)
+        assert not (root / "B" / INDEX_FILENAME).exists()
         assert (c / INDEX_FILENAME).exists()
         text = (c / INDEX_FILENAME).read_text(encoding="utf-8")
         assert BEGIN_TEMPLATE.format(name="children") in text
         assert BEGIN_TEMPLATE.format(name="notes") in text
+        assert all(
+            plan.files[f"B/C/c{suffix}.md"].owner_index == "B/C/内容索引.md"
+            for suffix in ["", "2", "3", "4", "5"]
+        )
 
         x = root / "X"
         y = root / "Y"
@@ -1987,7 +2190,13 @@ def run_self_test() -> None:
         assert "- [IgnoredChild](IgnoredChild/内容索引.md)（2 篇）：manual child summary" in text
 
         validation = validate(root, "", include_gitignored=False)
+        assert not validation["index_candidates"]
+        assert not validation["coverage_missing"]
         assert not validation["duplicate_coverage"]
+        assert not validation["misplaced_coverage"]
+        assert not validation["child_coverage_missing"]
+        assert not validation["duplicate_child_coverage"]
+        assert not validation["misplaced_child_coverage"]
     print("self-test: ok")
 
 
@@ -2017,6 +2226,11 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
             cmd.add_argument("--write", action="store_true", help="Write index and state changes.")
             cmd.add_argument("--todo-report", action="store_true", help="Write runtime/TODO.md after sync.")
             cmd.add_argument(
+                "--only-if-index-candidate",
+                action="store_true",
+                help="Write only when the sparse topology requires a new 内容索引.md.",
+            )
+            cmd.add_argument(
                 "--allow-large-todo-reset",
                 action="store_true",
                 help="Allow many existing summaries to be reset to INDEX_TODO after manual review.",
@@ -2024,6 +2238,10 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
 
     validate_cmd = sub.add_parser("validate")
     validate_cmd.add_argument("--show-paths", action="store_true")
+
+    check_cmd = sub.add_parser("check-indexes")
+    check_cmd.add_argument("--show-paths", action="store_true")
+    check_cmd.add_argument("--json", action="store_true")
 
     todo_cmd = sub.add_parser("todo")
     todo_cmd.add_argument("--write", action="store_true")
@@ -2056,6 +2274,42 @@ def main(argv: list[str] | None = None) -> int:
         run_self_test()
         return 0
 
+    if args.command == "check-indexes":
+        note_paths = collect_note_paths(root, include_gitignored=args.include_gitignored)
+        actual_index_paths = collect_index_paths(root, "", args.include_gitignored)
+        topology = build_index_topology(note_paths, actual_index_paths)
+        candidates = sorted(
+            rel for rel in topology.candidates if index_is_under_scope(rel, scope_rel)
+        )
+        if args.json:
+            print(
+                json.dumps(
+                    {
+                        "max_index_entries": MAX_INDEX_ENTRIES,
+                        "index_candidates": [
+                            {
+                                "index": rel,
+                                **{
+                                    key: value
+                                    for key, value in topology.meta_by_index[rel].items()
+                                    if key != "children"
+                                },
+                            }
+                            for rel in candidates
+                        ],
+                    },
+                    ensure_ascii=False,
+                    indent=2,
+                )
+            )
+        else:
+            print("content-index check-indexes")
+            print(f"max_index_entries: {MAX_INDEX_ENTRIES}")
+            print(f"index_candidates: {len(candidates)}")
+            if args.show_paths:
+                print_path_group("index candidates", candidates)
+        return 0
+
     if args.command in {"scan", "sync"}:
         plan = build_plan(
             root,
@@ -2069,6 +2323,10 @@ def main(argv: list[str] | None = None) -> int:
         print_plan_summary(plan, show_paths=args.show_paths)
         if args.command == "sync":
             if args.write:
+                if args.only_if_index_candidate and not plan.index_candidates:
+                    print("written: no")
+                    print("skipped: no_index_candidate")
+                    return 0
                 try:
                     write_plan(plan, allow_large_todo_reset=args.allow_large_todo_reset)
                 except RuntimeError as exc:
@@ -2090,8 +2348,13 @@ def main(argv: list[str] | None = None) -> int:
         result = validate(root, scope_rel, include_gitignored=args.include_gitignored)
         print_validation(result, show_paths=args.show_paths)
         failures = (
-            len(result["coverage_missing"])
+            len(result["index_candidates"])
+            + len(result["coverage_missing"])
             + len(result["duplicate_coverage"])
+            + len(result["misplaced_coverage"])
+            + len(result["child_coverage_missing"])
+            + len(result["duplicate_child_coverage"])
+            + len(result["misplaced_child_coverage"])
             + len(result["broken_note_links"])
             + len(result["broken_child_links"])
         )

@@ -4,15 +4,42 @@ const fs = require("fs");
 const path = require("path");
 
 const VIEW_TYPE_CONTENT_INDEX_TASKS = "content-index-sync-tasks";
+const AUTO_CHECK_IGNORED_PARTS = new Set([
+  ".git",
+  ".obsidian",
+  ".trash",
+  ".venv",
+  "venv",
+  "node_modules",
+  "__pycache__",
+  ".mypy_cache",
+  ".pytest_cache",
+  ".ruff_cache",
+  ".cache",
+  "dist",
+  "build",
+  "target"
+]);
+const AUTO_CHECK_IGNORED_ROOTS = new Set([
+  "Private",
+  "Assets",
+  "Images",
+  "Templates",
+  "tests"
+]);
 
 const DEFAULT_SETTINGS = {
   pythonCommand: "python",
   scriptPath: ".obsidian/plugins/content-index-sync/engine/content_index.py",
   autoRunDaily: true,
   autoRunDelayMs: 8000,
+  autoCheckIndexes: true,
+  autoCheckDelayMs: 1500,
+  autoCheckArgs: "sync --migrate --write --todo-report --only-if-index-candidate",
   dailyArgs: "sync --migrate --write --todo-report",
   manualArgs: "sync --migrate --write --todo-report",
   validateArgs: "validate",
+  statePath: ".obsidian/plugins/content-index-sync/runtime/state.json",
   todoPath: ".obsidian/plugins/content-index-sync/runtime/TODO.md",
   tasksPath: ".obsidian/plugins/content-index-sync/runtime/tasks.json",
   logPath: ".obsidian/plugins/content-index-sync/runtime/obsidian-plugin.log",
@@ -28,6 +55,9 @@ module.exports = class ContentIndexSyncPlugin extends Plugin {
   async onload() {
     await this.loadSettings();
     this.isRunning = false;
+    this.autoCheckTimer = null;
+    this.autoCheckRerun = false;
+    this.pendingAutoCheckPaths = new Set();
     this.statusBarItem = this.addStatusBarItem();
     this.updateStatusBar();
 
@@ -91,13 +121,34 @@ module.exports = class ContentIndexSyncPlugin extends Plugin {
 
     this.addSettingTab(new ContentIndexSyncSettingTab(this.app, this));
 
+    this.registerEvent(this.app.vault.on("create", (file) => {
+      this.queueAutomaticIndexCheck(file.path);
+    }));
+    this.registerEvent(this.app.vault.on("delete", (file) => {
+      this.queueAutomaticIndexCheck(file.path);
+    }));
+    this.registerEvent(this.app.vault.on("rename", (file, oldPath) => {
+      this.queueAutomaticIndexCheck(oldPath);
+      this.queueAutomaticIndexCheck(file.path);
+    }));
+
     this.app.workspace.onLayoutReady(() => {
-      window.setTimeout(() => this.maybeRunDailySync(), this.settings.autoRunDelayMs);
+      window.setTimeout(async () => {
+        const ranDailySync = await this.maybeRunDailySync();
+        if (!ranDailySync && this.settings.autoCheckIndexes) {
+          await this.runAutomaticIndexCheck("启动时内容索引检查");
+        }
+      }, this.settings.autoRunDelayMs);
     });
   }
 
   onunload() {
     this.isRunning = false;
+    if (this.autoCheckTimer !== null) {
+      window.clearTimeout(this.autoCheckTimer);
+      this.autoCheckTimer = null;
+    }
+    this.pendingAutoCheckPaths.clear();
     this.app.workspace.detachLeavesOfType(VIEW_TYPE_CONTENT_INDEX_TASKS);
   }
 
@@ -123,16 +174,58 @@ module.exports = class ContentIndexSyncPlugin extends Plugin {
 
   async maybeRunDailySync() {
     if (!this.settings.autoRunDaily) {
-      return;
+      return false;
     }
     const today = localDateString();
     if (this.settings.lastAutoRunDate === today) {
-      return;
+      return false;
     }
     this.settings.lastAutoRunDate = today;
     await this.saveSettings();
     await this.runScript(this.settings.dailyArgs, {
       label: "每日内容索引同步",
+      showSuccessModal: false,
+      showFailureModal: true
+    });
+    return true;
+  }
+
+  queueAutomaticIndexCheck(filePath) {
+    if (!this.settings.autoCheckIndexes || !isIndexRelevantMarkdownPath(filePath)) {
+      return;
+    }
+    this.pendingAutoCheckPaths.add(normalizeVaultPath(filePath));
+    if (this.isRunning) {
+      this.autoCheckRerun = true;
+      return;
+    }
+    this.scheduleAutomaticIndexCheck();
+  }
+
+  scheduleAutomaticIndexCheck() {
+    if (this.autoCheckTimer !== null) {
+      window.clearTimeout(this.autoCheckTimer);
+    }
+    this.autoCheckTimer = window.setTimeout(() => {
+      this.autoCheckTimer = null;
+      this.runAutomaticIndexCheck("自动内容索引检查");
+    }, this.settings.autoCheckDelayMs);
+  }
+
+  async runAutomaticIndexCheck(label) {
+    if (!this.settings.autoCheckIndexes) {
+      return false;
+    }
+    if (this.isRunning) {
+      this.autoCheckRerun = true;
+      return false;
+    }
+    this.pendingAutoCheckPaths.clear();
+    this.autoCheckRerun = false;
+    return this.runScript(this.settings.autoCheckArgs, {
+      label,
+      showStartNotice: false,
+      showSuccessNotice: false,
       showSuccessModal: false,
       showFailureModal: true
     });
@@ -285,7 +378,9 @@ module.exports = class ContentIndexSyncPlugin extends Plugin {
     this.settings.lastStatus = "running";
     await this.saveSettings();
     this.updateStatusBar();
-    new Notice(`${options.label}开始。`, 3000);
+    if (options.showStartNotice !== false) {
+      new Notice(`${options.label}开始。`, 3000);
+    }
     let succeeded = false;
 
     try {
@@ -298,7 +393,9 @@ module.exports = class ContentIndexSyncPlugin extends Plugin {
         const detail = formatCounts(counts);
         this.settings.lastStatus = "ok";
         await this.saveSettings();
-        new Notice(detail ? `${options.label}完成：${detail}` : `${options.label}完成。`, 7000);
+        if (options.showSuccessNotice !== false) {
+          new Notice(detail ? `${options.label}完成：${detail}` : `${options.label}完成。`, 7000);
+        }
         if (options.showSuccessModal) {
           new OutputModal(this.app, options.label, output || "完成。").open();
         }
@@ -322,6 +419,9 @@ module.exports = class ContentIndexSyncPlugin extends Plugin {
     } finally {
       this.isRunning = false;
       this.updateStatusBar();
+      if (this.settings.autoCheckIndexes && (this.autoCheckRerun || this.pendingAutoCheckPaths.size)) {
+        this.scheduleAutomaticIndexCheck();
+      }
     }
     return succeeded;
   }
@@ -395,7 +495,28 @@ module.exports = class ContentIndexSyncPlugin extends Plugin {
       new Notice("请先打开一篇 Markdown 笔记。", 5000);
       return;
     }
-    const ownerIndex = ownerIndexForNote(active.path);
+    if (active.name === "内容索引.md") {
+      await this.openVaultFile(active.path);
+      return;
+    }
+    const stateText = this.readVaultText(this.settings.statePath);
+    if (stateText === null) {
+      new Notice("内容索引状态还没有生成。请先同步内容索引。", 6000);
+      return;
+    }
+    let state;
+    try {
+      state = JSON.parse(stateText);
+    } catch (error) {
+      new Notice(`内容索引状态无法解析：${error.message}`, 8000);
+      return;
+    }
+    const record = state.files && state.files[active.path];
+    const ownerIndex = record && record.owner_index;
+    if (!ownerIndex) {
+      new Notice("当前笔记还没有索引归属。请先同步内容索引。", 6000);
+      return;
+    }
     await this.openVaultFile(ownerIndex);
   }
 
@@ -501,6 +622,29 @@ class ContentIndexSyncSettingTab extends PluginSettingTab {
       );
 
     new Setting(containerEl)
+      .setName("自动检查新增索引")
+      .setDesc("启动时以及 Markdown 文件新增、删除或重命名后，自动重算稀疏索引拓扑并同步。")
+      .addToggle((toggle) =>
+        toggle.setValue(this.plugin.settings.autoCheckIndexes).onChange(async (value) => {
+          this.plugin.settings.autoCheckIndexes = value;
+          await this.plugin.saveSettings();
+        })
+      );
+
+    new Setting(containerEl)
+      .setName("文件变化检查延迟")
+      .setDesc("合并连续文件变化后再检查的毫秒数。")
+      .addText((text) =>
+        text.setValue(String(this.plugin.settings.autoCheckDelayMs)).onChange(async (value) => {
+          const parsed = Number.parseInt(value, 10);
+          if (!Number.isNaN(parsed) && parsed >= 0) {
+            this.plugin.settings.autoCheckDelayMs = parsed;
+            await this.plugin.saveSettings();
+          }
+        })
+      );
+
+    new Setting(containerEl)
       .setName("自动同步延迟")
       .setDesc("Obsidian 打开后延迟多少毫秒再运行。")
       .addText((text) =>
@@ -534,6 +678,16 @@ class ContentIndexSyncSettingTab extends PluginSettingTab {
       );
 
     new Setting(containerEl)
+      .setName("运行状态路径")
+      .setDesc("相对于 vault 根目录，用于查询笔记实际所属索引。")
+      .addText((text) =>
+        text.setValue(this.plugin.settings.statePath).onChange(async (value) => {
+          this.plugin.settings.statePath = value.trim() || DEFAULT_SETTINGS.statePath;
+          await this.plugin.saveSettings();
+        })
+      );
+
+    new Setting(containerEl)
       .setName("手动同步参数")
       .setDesc("功能区按钮和命令面板使用这组参数。")
       .addTextArea((text) =>
@@ -549,6 +703,16 @@ class ContentIndexSyncSettingTab extends PluginSettingTab {
       .addTextArea((text) =>
         text.setValue(this.plugin.settings.dailyArgs).onChange(async (value) => {
           this.plugin.settings.dailyArgs = value.trim() || DEFAULT_SETTINGS.dailyArgs;
+          await this.plugin.saveSettings();
+        })
+      );
+
+    new Setting(containerEl)
+      .setName("自动检查参数")
+      .setDesc("启动检查和文件变化检查使用这组参数；默认仅在需要新索引时写入。")
+      .addTextArea((text) =>
+        text.setValue(this.plugin.settings.autoCheckArgs).onChange(async (value) => {
+          this.plugin.settings.autoCheckArgs = value.trim() || DEFAULT_SETTINGS.autoCheckArgs;
           await this.plugin.saveSettings();
         })
       );
@@ -969,6 +1133,22 @@ function normalizeVaultPath(value) {
   return String(value || "").trim().replace(/\\/g, "/").replace(/^\.\/+/, "");
 }
 
+function isIndexRelevantMarkdownPath(filePath) {
+  const normalized = normalizeVaultPath(filePath);
+  if (
+    !normalized.toLowerCase().endsWith(".md")
+    || normalized.endsWith("/内容索引.md")
+    || normalized === "内容索引.md"
+  ) {
+    return false;
+  }
+  const parts = normalized.split("/");
+  if (AUTO_CHECK_IGNORED_ROOTS.has(parts[0])) {
+    return false;
+  }
+  return !parts.some((part) => AUTO_CHECK_IGNORED_PARTS.has(part));
+}
+
 function normalizeFileOpenMode(value) {
   return ["replace", "tab", "split"].includes(value) ? value : DEFAULT_SETTINGS.fileOpenMode;
 }
@@ -987,6 +1167,10 @@ function migrateLegacySettings(settings) {
   let changed = false;
   let migratedScriptPath = false;
   const legacyPaths = {
+    statePath: [
+      ".content-index/runtime/state.json",
+      ".obsidian/plugins/content-index-sync/runtime/state.json"
+    ],
     scriptPath: [
       ".content-index/content_index.py",
       ".obsidian/plugins/content-index-sync/engine/content_index.py"
@@ -1040,11 +1224,6 @@ function migrateLegacySettings(settings) {
 function parentPath(filePath) {
   const index = filePath.lastIndexOf("/");
   return index === -1 ? "" : filePath.slice(0, index);
-}
-
-function ownerIndexForNote(filePath) {
-  const parent = parentPath(filePath);
-  return parent ? `${parent}/内容索引.md` : "内容索引.md";
 }
 
 function groupTasks(tasks) {
