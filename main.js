@@ -410,7 +410,7 @@ module.exports = class ContentIndexSyncPlugin extends Plugin {
       return this.runScript(argString, options);
     }
     if (scoped) {
-      new Notice("排除目录仍有待清理的内容索引。请使用“同步内容索引”完成全量清理。", 8000);
+      new Notice("\u6392\u9664\u76ee\u5f55\u4ecd\u6709\u5f85\u6e05\u7406\u7684\u5185\u5bb9\u7d22\u5f15\u3002\u8bf7\u4f7f\u7528\u201c\u540c\u6b65\u5185\u5bb9\u7d22\u5f15\u201d\u5b8c\u6210\u5168\u91cf\u6e05\u7406\u3002", 8000);
       return false;
     }
     new ExclusionCleanupModal(this.app, preview, async () => {
@@ -712,12 +712,13 @@ class ContentIndexSyncSettingTab extends PluginSettingTab {
         })
       );
 
-    containerEl.createEl("h3", { text: "内容索引排除" });
+    const excludedFolders = normalizeExcludedFolders(this.plugin.settings.excludeFolders);
+    containerEl.createEl("h3", { text: "\u5185\u5bb9\u7d22\u5f15\u6392\u9664" });
     new Setting(containerEl)
-      .setName("排除文件夹")
-      .setDesc("所选文件夹及其全部子文件夹不参与内容索引。首次同步会列出并确认要删除的旧索引和祖先入口。")
+      .setName("\u6392\u9664\u6587\u4ef6\u5939")
+      .setDesc("\u6240\u9009\u6587\u4ef6\u5939\u53ca\u5176\u5168\u90e8\u5b50\u6587\u4ef6\u5939\u4e0d\u53c2\u4e0e\u5185\u5bb9\u7d22\u5f15\u3002\u9996\u6b21\u540c\u6b65\u4f1a\u5217\u51fa\u5e76\u786e\u8ba4\u8981\u5220\u9664\u7684\u65e7\u7d22\u5f15\u548c\u7956\u5148\u5165\u53e3\u3002")
       .addButton((button) =>
-        button.setButtonText("添加文件夹").onClick(() => {
+        button.setButtonText("\u6dfb\u52a0\u6587\u4ef6\u5939").onClick(() => {
           new FolderPickerModal(this.app, async (folder) => {
             this.plugin.settings.excludeFolders = normalizeExcludedFolders([
               ...this.plugin.settings.excludeFolders,
@@ -729,19 +730,25 @@ class ContentIndexSyncSettingTab extends PluginSettingTab {
         })
       );
 
-    for (const folder of normalizeExcludedFolders(this.plugin.settings.excludeFolders)) {
-      new Setting(containerEl)
-        .setName(folder)
-        .setDesc("该文件夹及其后代不会进入内容索引。")
-        .addButton((button) =>
-          button.setButtonText("移除").setWarning().onClick(async () => {
-            this.plugin.settings.excludeFolders = this.plugin.settings.excludeFolders.filter(
-              (value) => normalizeVaultPath(value) !== folder
-            );
-            await this.plugin.saveSettings();
-            this.display();
-          })
+    const excludedList = containerEl.createDiv({ cls: "content-index-sync-excluded-list" });
+    if (!excludedFolders.length) {
+      excludedList.createEl("div", {
+        text: "\u672a\u6392\u9664\u4efb\u4f55\u6587\u4ef6\u5939\u3002",
+        cls: "content-index-sync-excluded-empty"
+      });
+    }
+    for (const folder of excludedFolders) {
+      const item = excludedList.createDiv({ cls: "content-index-sync-excluded-item" });
+      item.createEl("code", { text: folder, cls: "content-index-sync-excluded-path" });
+      const remove = item.createEl("button", { text: "\u79fb\u9664", cls: "content-index-sync-excluded-remove" });
+      remove.addClass("mod-warning");
+      remove.onclick = async () => {
+        this.plugin.settings.excludeFolders = this.plugin.settings.excludeFolders.filter(
+          (value) => normalizeVaultPath(value) !== folder
         );
+        await this.plugin.saveSettings();
+        this.display();
+      };
     }
 
     new Setting(containerEl)
@@ -1123,26 +1130,81 @@ class FolderPickerModal extends Modal {
   constructor(app, onSelect) {
     super(app);
     this.onSelect = onSelect;
+    this.currentPath = "";
+    this.query = "";
   }
 
   onOpen() {
-    const { contentEl } = this;
-    contentEl.empty();
-    contentEl.createEl("h2", { text: "选择要排除的文件夹" });
-    contentEl.createEl("p", { text: "仓库根目录不能排除。" });
-    const tree = contentEl.createDiv({ cls: "content-index-sync-folder-tree" });
-    const folders = this.app.vault
+    this.render();
+  }
+
+  getFolders() {
+    return this.app.vault
       .getAllLoadedFiles()
       .filter((file) => file instanceof TFolder && file.path)
       .sort((a, b) => a.path.localeCompare(b.path));
-    for (const folder of folders) {
-      const depth = folder.path.split("/").length - 1;
-      const button = tree.createEl("button", {
-        text: folder.name,
-        cls: "content-index-sync-folder-choice"
-      });
-      button.style.marginLeft = `${depth * 16}px`;
-      button.onclick = async () => {
+  }
+
+  render() {
+    const { contentEl } = this;
+    contentEl.empty();
+    contentEl.createEl("h2", { text: "\u9009\u62e9\u8981\u6392\u9664\u7684\u6587\u4ef6\u5939" });
+    contentEl.createEl("p", { text: "\u9010\u7ea7\u8fdb\u5165\u6587\u4ef6\u5939\uff0c\u6216\u76f4\u63a5\u641c\u7d22\u540d\u79f0\u4e0e\u8def\u5f84\u3002\u4ed3\u5e93\u6839\u76ee\u5f55\u4e0d\u80fd\u6392\u9664\u3002" });
+
+    const breadcrumb = contentEl.createDiv({ cls: "content-index-sync-folder-breadcrumb" });
+    const root = breadcrumb.createEl("button", { text: "\u4ed3\u5e93\u6839\u76ee\u5f55" });
+    root.onclick = () => {
+      this.currentPath = "";
+      this.query = "";
+      this.render();
+    };
+    let traversed = "";
+    for (const part of this.currentPath.split("/").filter(Boolean)) {
+      traversed = traversed ? `${traversed}/${part}` : part;
+      breadcrumb.createSpan({ text: " / ", cls: "content-index-sync-folder-separator" });
+      const pathAtLevel = traversed;
+      const step = breadcrumb.createEl("button", { text: part });
+      step.onclick = () => {
+        this.currentPath = pathAtLevel;
+        this.query = "";
+        this.render();
+      };
+    }
+
+    const search = contentEl.createEl("input", {
+      type: "search",
+      placeholder: "\u641c\u7d22\u6587\u4ef6\u5939\u540d\u79f0\u6216\u8def\u5f84",
+      cls: "content-index-sync-folder-search"
+    });
+    search.value = this.query;
+    search.addEventListener("input", () => {
+      this.query = search.value.trim();
+      this.render();
+    });
+    if (this.query) {
+      search.focus();
+    }
+
+    const folders = this.getFolders();
+    const candidates = this.query
+      ? folders.filter((folder) => folder.path.toLocaleLowerCase().includes(this.query.toLocaleLowerCase()))
+      : folders.filter((folder) => parentPath(folder.path) === this.currentPath);
+    const list = contentEl.createDiv({ cls: "content-index-sync-folder-list" });
+    if (!candidates.length) {
+      list.createEl("div", { text: "\u6ca1\u6709\u5339\u914d\u7684\u6587\u4ef6\u5939\u3002", cls: "content-index-sync-excluded-empty" });
+      return;
+    }
+    for (const folder of candidates) {
+      const row = list.createDiv({ cls: "content-index-sync-folder-row" });
+      const open = row.createEl("button", { text: folder.name, cls: "content-index-sync-folder-open" });
+      open.onclick = () => {
+        this.currentPath = folder.path;
+        this.query = "";
+        this.render();
+      };
+      row.createEl("code", { text: folder.path, cls: "content-index-sync-folder-path" });
+      const select = row.createEl("button", { text: "\u9009\u62e9", cls: "mod-cta" });
+      select.onclick = async () => {
         this.close();
         await this.onSelect(normalizeVaultPath(folder.path));
       };
@@ -1160,12 +1222,12 @@ class ExclusionCleanupModal extends Modal {
   onOpen() {
     const { contentEl } = this;
     contentEl.empty();
-    contentEl.createEl("h2", { text: "确认清理已排除文件夹的内容索引" });
+    contentEl.createEl("h2", { text: "\u786e\u8ba4\u6e05\u7406\u5df2\u6392\u9664\u6587\u4ef6\u5939\u7684\u5185\u5bb9\u7d22\u5f15" });
     const body = contentEl.createEl("pre", { cls: "content-index-sync-output" });
     body.setText(formatExclusionCleanupPreview(this.preview));
     const actions = contentEl.createDiv({ cls: "content-index-sync-toolbar" });
-    actions.createEl("button", { text: "取消" }).onclick = () => this.close();
-    const confirm = actions.createEl("button", { text: "确认清理" });
+    actions.createEl("button", { text: "\u53d6\u6d88" }).onclick = () => this.close();
+    const confirm = actions.createEl("button", { text: "\u786e\u8ba4\u6e05\u7406" });
     confirm.addClass("mod-warning");
     confirm.onclick = async () => {
       this.close();
@@ -1179,7 +1241,12 @@ function spawnProcess(command, args, cwd) {
     const child = spawn(command, args, {
       cwd,
       windowsHide: true,
-      shell: false
+      shell: false,
+      env: {
+        ...process.env,
+        PYTHONUTF8: "1",
+        PYTHONIOENCODING: "utf-8"
+      }
     });
     let stdout = "";
     let stderr = "";
@@ -1338,32 +1405,32 @@ function isPathExcluded(filePath, excludedFolders) {
 
 function formatExclusionCleanupPreview(preview) {
   const sections = [
-    "以下更改会在确认后执行。取消不会写入任何索引或运行时状态。",
+    "\u4ee5\u4e0b\u66f4\u6539\u4f1a\u5728\u786e\u8ba4\u540e\u6267\u884c\u3002\u53d6\u6d88\u4e0d\u4f1a\u5199\u5165\u4efb\u4f55\u7d22\u5f15\u6216\u8fd0\u884c\u65f6\u72b6\u6001\u3002",
     "",
-    "将删除的内容索引："
+    "\u5c06\u5220\u9664\u7684\u5185\u5bb9\u7d22\u5f15\uff1a"
   ];
   appendPreviewPaths(sections, preview.index_deletes || [], "- ");
-  sections.push("", "将移除的笔记条目：");
+  sections.push("", "\u5c06\u79fb\u9664\u7684\u7b14\u8bb0\u6761\u76ee\uff1a");
   appendPreviewPaths(
     sections,
     (preview.note_entries || []).map((entry) => `${entry.owner_index} -> ${entry.source_note}`),
     "- "
   );
-  sections.push("", "将移除的子索引入口：");
+  sections.push("", "\u5c06\u79fb\u9664\u7684\u5b50\u7d22\u5f15\u5165\u53e3\uff1a");
   appendPreviewPaths(
     sections,
     (preview.child_entries || []).map((entry) => `${entry.owner_index} -> ${entry.child_index}`),
     "- "
   );
   if ((preview.state_files || []).length) {
-    sections.push("", `将移除 ${preview.state_files.length} 条已排除笔记的运行时状态。`);
+    sections.push("", `\u5c06\u79fb\u9664 ${preview.state_files.length} \u6761\u5df2\u6392\u9664\u7b14\u8bb0\u7684\u8fd0\u884c\u65f6\u72b6\u6001\u3002`);
   }
   return sections.join("\n");
 }
 
 function appendPreviewPaths(lines, paths, prefix) {
   if (!paths.length) {
-    lines.push("- 无");
+    lines.push("- \u65e0");
     return;
   }
   for (const path of paths) {
