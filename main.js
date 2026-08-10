@@ -104,6 +104,11 @@ module.exports = class ContentIndexSyncPlugin extends Plugin {
       callback: () => this.resetTaskCursor()
     });
     this.addCommand({
+      id: "reset-all-content-index-summaries",
+      name: "重置所有内容索引摘要",
+      callback: () => this.confirmResetAllSummaries()
+    });
+    this.addCommand({
       id: "open-current-file-content-index",
       name: "打开当前笔记的内容索引",
       callback: () => this.openCurrentFileIndex()
@@ -266,6 +271,25 @@ module.exports = class ContentIndexSyncPlugin extends Plugin {
       showSuccessModal: true,
       showFailureModal: true
     });
+  }
+
+  confirmResetAllSummaries() {
+    new ConfirmModal(
+      this.app,
+      "重置所有内容索引摘要",
+      "将所有仍存在笔记的摘要重置为 INDEX_TODO，并将现有索引托管区块中的子索引介绍重置为 INDEX_TODO。INDEX_MISSING 条目保持不变。执行前会在 runtime/backups 中备份状态、任务清单和现有内容索引；不会创建或删除内容索引.md。",
+      async () => {
+        const ok = await this.runScript("reset-summaries --write", {
+          label: "重置所有内容索引摘要",
+          showSuccessModal: true,
+          showFailureModal: true
+        });
+        if (ok) {
+          this.showTaskDashboard();
+        }
+      },
+      "确认重置"
+    ).open();
   }
 
   async confirmPruneMissing() {
@@ -978,11 +1002,12 @@ class OutputModal extends Modal {
 }
 
 class ConfirmModal extends Modal {
-  constructor(app, title, body, onConfirm) {
+  constructor(app, title, body, onConfirm, confirmText = "确认移除") {
     super(app);
     this.title = title;
     this.body = body;
     this.onConfirm = onConfirm;
+    this.confirmText = confirmText;
   }
 
   onOpen() {
@@ -996,7 +1021,7 @@ class ConfirmModal extends Modal {
     }
     const actions = contentEl.createDiv({ cls: "content-index-sync-toolbar" });
     actions.createEl("button", { text: "取消" }).onclick = () => this.close();
-    const confirm = actions.createEl("button", { text: "确认移除" });
+    const confirm = actions.createEl("button", { text: this.confirmText });
     confirm.addClass("mod-warning");
     confirm.onclick = async () => {
       this.close();
@@ -1108,6 +1133,12 @@ function formatCounts(counts) {
   }
   if (Number.isInteger(counts.index_creates)) {
     parts.push(`新建索引 ${counts.index_creates}`);
+  }
+  if (Number.isInteger(counts.state_resets)) {
+    parts.push(`重置摘要 ${counts.state_resets}`);
+  }
+  if (Number.isInteger(counts.index_entry_resets)) {
+    parts.push(`重置索引条目 ${counts.index_entry_resets}`);
   }
   return parts.join("，");
 }

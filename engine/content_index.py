@@ -1683,6 +1683,165 @@ def write_tasks_file(root: Path, state_path: Path, tasks_path: Path, *, limit: i
     return path_to_rel(root, tasks_path)
 
 
+def reset_index_entry_summaries(
+    root: Path,
+    index_rel: str,
+    text: str,
+    files: dict[str, dict[str, Any]],
+) -> tuple[str, int]:
+    active_block: str | None = None
+    resets = 0
+    output: list[str] = []
+
+    for line in text.splitlines(keepends=True):
+        content = line.rstrip("\r\n")
+        line_ending = line[len(content) :]
+        if content == BEGIN_TEMPLATE.format(name="notes"):
+            active_block = "notes"
+        elif content == BEGIN_TEMPLATE.format(name="children"):
+            active_block = "children"
+        elif content in {
+            END_TEMPLATE.format(name="notes"),
+            END_TEMPLATE.format(name="children"),
+        }:
+            active_block = None
+
+        if active_block:
+            entry = ENTRY_RE.match(content) or BULLET_RE.match(content)
+            if entry:
+                target_rel = resolve_markdown_link(index_rel, entry.group("link"))
+                target_path = rel_to_path(root, target_rel) if target_rel else None
+                is_missing_note = (
+                    active_block == "notes"
+                    and target_rel in files
+                    and files[target_rel].get("file_status") == "missing"
+                )
+                if target_path and target_path.exists() and not is_missing_note:
+                    if entry.group("summary").strip() != TODO_MARKER:
+                        content = f"{content[:entry.start('summary')]}{TODO_MARKER}"
+                        resets += 1
+        output.append(content + line_ending)
+
+    return "".join(output), resets
+
+
+def write_summary_reset_backup(
+    root: Path,
+    backup_root: Path,
+    state_path: Path,
+    todo_path: Path,
+    tasks_path: Path,
+    index_paths: list[str],
+) -> Path:
+    timestamp = dt.datetime.now().strftime("%Y%m%d-%H%M%S-%f")
+    backup_dir = backup_root / f"reset-summaries-{timestamp}"
+    if backup_dir.exists():
+        raise RuntimeError(f"backup path already exists: {path_to_rel(root, backup_dir)}")
+    backup_dir.mkdir(parents=True)
+
+    index_backup_dir = backup_dir / "indexes"
+    for index_rel in index_paths:
+        source = rel_to_path(root, index_rel)
+        destination = index_backup_dir / Path(index_rel)
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(source, destination)
+
+    for source in (state_path, todo_path, tasks_path):
+        if source.exists():
+            shutil.copy2(source, backup_dir / source.name)
+
+    write_json_atomic(
+        backup_dir / "manifest.json",
+        {
+            "created_at": now_iso(),
+            "operation": "reset-summaries",
+            "index_file_count": len(index_paths),
+            "index_paths": index_paths,
+            "state_path": path_to_rel(root, state_path),
+            "todo_path": path_to_rel(root, todo_path),
+            "tasks_path": path_to_rel(root, tasks_path),
+        },
+    )
+    return backup_dir
+
+
+def reset_summary_memory(
+    root: Path,
+    state_path: Path,
+    backup_root: Path,
+    *,
+    write: bool,
+) -> dict[str, Any]:
+    state = load_state(state_path)
+    files = state.get("files", {})
+    reset_state = copy.deepcopy(state)
+    reset_at = now_iso()
+    state_resets = 0
+    for record in reset_state.get("files", {}).values():
+        if record.get("file_status", "present") == "missing":
+            continue
+        if record.get("summary_status") != "todo" or record.get("summary") != TODO_MARKER:
+            record["summary_status"] = "todo"
+            record["summary"] = TODO_MARKER
+            record["task_changed_at"] = reset_at
+            state_resets += 1
+
+    index_paths = sorted(collect_index_paths(root, "", include_gitignored=False))
+    index_updates: dict[str, str] = {}
+    index_entry_resets = 0
+    for index_rel in index_paths:
+        path = rel_to_path(root, index_rel)
+        original_text = path.read_text(encoding="utf-8", errors="replace")
+        updated_text, resets = reset_index_entry_summaries(root, index_rel, original_text, files)
+        if updated_text != original_text:
+            index_updates[index_rel] = updated_text
+            index_entry_resets += resets
+
+    result: dict[str, Any] = {
+        "present_records": sum(
+            1 for record in files.values() if record.get("file_status", "present") != "missing"
+        ),
+        "state_resets": state_resets,
+        "index_files": len(index_paths),
+        "index_entry_resets": index_entry_resets,
+        "backup": "",
+        "todo_report": "",
+        "tasks_json": "",
+        "written": write,
+    }
+    if not write:
+        return result
+
+    todo_path = rel_to_path(root, TODO_REL)
+    tasks_path = rel_to_path(root, TASKS_REL)
+    backup_dir = write_summary_reset_backup(
+        root,
+        backup_root,
+        state_path,
+        todo_path,
+        tasks_path,
+        index_paths,
+    )
+    for index_rel, text in sorted(index_updates.items()):
+        write_text_atomic(rel_to_path(root, index_rel), text)
+    write_json_atomic(state_path, reset_state)
+    result["backup"] = path_to_rel(root, backup_dir)
+    result["todo_report"] = write_todo_report(root, state_path, todo_path, limit=None)
+    result["tasks_json"] = write_tasks_file(root, state_path, tasks_path, limit=None)
+    return result
+
+
+def print_summary_reset(result: dict[str, Any]) -> None:
+    print("content-index reset-summaries")
+    for key in ("present_records", "state_resets", "index_files", "index_entry_resets"):
+        print(f"{key}: {result[key]}")
+    if result["written"]:
+        print(f"backup: {result['backup']}")
+        print(f"todo_report: {result['todo_report']}")
+        print(f"tasks_json: {result['tasks_json']}")
+    print(f"written: {'yes' if result['written'] else 'no'}")
+
+
 def prune_targets_from_notes_block(text: str, index_rel: str, targets: set[str]) -> tuple[str, int]:
     lines = text.splitlines()
     output: list[str] = []
@@ -2199,6 +2358,80 @@ def run_self_test() -> None:
         assert not validation["child_coverage_missing"]
         assert not validation["duplicate_child_coverage"]
         assert not validation["misplaced_child_coverage"]
+
+        reset_root = root / "ResetSummary"
+        reset_root.mkdir()
+        (reset_root / "live.md").write_text("live\n", encoding="utf-8")
+        (reset_root / "Child").mkdir()
+        (reset_root / "Child" / INDEX_FILENAME).write_text("# Child\n", encoding="utf-8")
+        (reset_root / INDEX_FILENAME).write_text(
+            "# ResetSummary\n\n"
+            "## 子文件夹\n\n"
+            "<!-- INDEX:BEGIN children -->\n"
+            "- [Child](Child/内容索引.md)：child summary\n"
+            "<!-- INDEX:END children -->\n\n"
+            "## 笔记\n\n"
+            "<!-- INDEX:BEGIN notes -->\n"
+            "1. [live](live.md)：live summary\n"
+            "2. [missing](missing.md)：INDEX_MISSING missing summary\n"
+            "<!-- INDEX:END notes -->\n",
+            encoding="utf-8",
+        )
+        reset_state_path = reset_root / STATE_REL
+        write_json_atomic(
+            reset_state_path,
+            {
+                "version": 2,
+                "files": {
+                    "live.md": FileRecord(
+                        rel="live.md",
+                        hash="live",
+                        size=4,
+                        mtime_ns=1,
+                        owner_index=INDEX_FILENAME,
+                        summary_status="done",
+                        summary="live summary",
+                    ).to_json(),
+                    "missing.md": FileRecord(
+                        rel="missing.md",
+                        hash="missing",
+                        size=0,
+                        mtime_ns=0,
+                        owner_index=INDEX_FILENAME,
+                        file_status="missing",
+                        summary_status="missing",
+                        summary="INDEX_MISSING missing summary",
+                    ).to_json(),
+                },
+                "indexes": {},
+            },
+        )
+        preview = reset_summary_memory(
+            reset_root,
+            reset_state_path,
+            reset_root / BACKUPS_REL,
+            write=False,
+        )
+        assert preview["state_resets"] == 1
+        assert preview["index_entry_resets"] == 2
+        assert "live summary" in (reset_root / INDEX_FILENAME).read_text(encoding="utf-8")
+        reset_result = reset_summary_memory(
+            reset_root,
+            reset_state_path,
+            reset_root / BACKUPS_REL,
+            write=True,
+        )
+        reset_text = (reset_root / INDEX_FILENAME).read_text(encoding="utf-8")
+        assert "- [Child](Child/内容索引.md)：INDEX_TODO" in reset_text
+        assert "1. [live](live.md)：INDEX_TODO" in reset_text
+        assert "2. [missing](missing.md)：INDEX_MISSING missing summary" in reset_text
+        reset_state = load_state(reset_state_path)
+        assert reset_state["files"]["live.md"]["summary_status"] == "todo"
+        assert reset_state["files"]["live.md"]["summary"] == TODO_MARKER
+        assert reset_state["files"]["missing.md"]["summary_status"] == "missing"
+        assert (reset_root / reset_result["backup"] / "indexes" / INDEX_FILENAME).exists()
+        reset_tasks = json.loads((reset_root / TASKS_REL).read_text(encoding="utf-8"))
+        assert reset_tasks["task_count"] == 2
     print("self-test: ok")
 
 
@@ -2248,6 +2481,17 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     todo_cmd = sub.add_parser("todo")
     todo_cmd.add_argument("--write", action="store_true")
     todo_cmd.add_argument("--limit", type=int, default=None)
+
+    reset_cmd = sub.add_parser(
+        "reset-summaries",
+        help="Reset all existing-note and child-index summaries to INDEX_TODO.",
+    )
+    reset_cmd.add_argument("--write", action="store_true", help="Write reset state, indexes, tasks, and backup.")
+    reset_cmd.add_argument(
+        "--backup-dir",
+        default=BACKUPS_REL,
+        help="Backup directory relative to the vault root.",
+    )
 
     prune_cmd = sub.add_parser("prune-missing")
     prune_cmd.add_argument("--path", action="append", required=True, help="Confirmed deleted source-note path.")
@@ -2381,6 +2625,16 @@ def main(argv: list[str] | None = None) -> int:
             tasks_rel = write_tasks_file(root, state_path, tasks_path, limit=args.limit)
             print(f"written: {report_rel}")
             print(f"tasks_json: {tasks_rel}")
+        return 0
+
+    if args.command == "reset-summaries":
+        backup_root = (
+            rel_to_path(root, args.backup_dir)
+            if not Path(args.backup_dir).is_absolute()
+            else Path(args.backup_dir)
+        )
+        result = reset_summary_memory(root, state_path, backup_root, write=args.write)
+        print_summary_reset(result)
         return 0
 
     if args.command == "prune-missing":
