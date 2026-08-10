@@ -782,18 +782,38 @@ def build_plan(
         if not is_excluded(rel, excluded_dirs)
     }
     topology = build_index_topology(all_note_paths, actual_index_paths)
+    all_current_files = collect_current_files(root, old_state, scope_rel, include_gitignored)
+    excluded_current_files = {
+        rel: record
+        for rel, record in all_current_files.items()
+        if is_excluded(rel, excluded_dirs)
+    }
     current_files = {
         rel: record
-        for rel, record in collect_current_files(root, old_state, scope_rel, include_gitignored).items()
+        for rel, record in all_current_files.items()
         if not is_excluded(rel, excluded_dirs)
     }
+    scoped_old = {
+        rel
+        for rel in old_files
+        if is_under_scope(rel, scope_rel) and not is_excluded(rel, excluded_dirs)
+    }
+    excluded_moved_old_paths = set(
+        detect_unique_moves(
+            old_files,
+            excluded_current_files,
+            scoped_old,
+            set(excluded_current_files),
+        )
+    )
     parsed_note_entries, parsed_child_entries = parse_all_index_entries(root, actual_index_paths)
     all_parsed_note_entries, all_parsed_child_entries = parse_all_index_entries(root, all_index_paths)
     excluded_note_entries = {
         (entry.index_rel, entry.target_rel)
         for entries in all_parsed_note_entries.values()
         for entry in entries
-        if entry.index_rel not in index_deletes and is_excluded(entry.target_rel, excluded_dirs)
+        if entry.index_rel not in index_deletes
+        and (is_excluded(entry.target_rel, excluded_dirs) or entry.target_rel in excluded_moved_old_paths)
     }
     excluded_child_entries = {
         (entry.index_rel, entry.target_rel)
@@ -803,19 +823,16 @@ def build_plan(
         and is_excluded(dir_rel_for_index(entry.target_rel), excluded_dirs)
     }
     excluded_state_files = {
-        rel for rel in old_files if is_excluded(rel, excluded_dirs)
+        rel
+        for rel in old_files
+        if is_excluded(rel, excluded_dirs) or rel in excluded_moved_old_paths
     }
     current_paths = set(current_files)
     indexed_current = set(parsed_note_entries) & current_paths
 
     if old_files:
-        scoped_old = {
-            rel
-            for rel in old_files
-            if is_under_scope(rel, scope_rel) and not is_excluded(rel, excluded_dirs)
-        }
         new_files = current_paths - set(old_files) - indexed_current
-        missing_files = scoped_old - current_paths
+        missing_files = scoped_old - current_paths - excluded_moved_old_paths
         changed_files = {
             rel
             for rel in current_paths & set(old_files)
@@ -2505,6 +2522,20 @@ def run_self_test() -> None:
         assert any(entry["source_note"] == "ExcludedSmall/small.md" for entry in preview["note_entries"])
         write_plan(excluded_plan)
         assert "ExcludedSmall/small.md" not in root_index_path.read_text(encoding="utf-8")
+
+        move_source = root / "IncludedMove"
+        move_source.mkdir()
+        (move_source / "old.md").write_text("move into excluded\n", encoding="utf-8")
+        plan = build_plan(root, state_path, migrate=True, excluded_dirs=excluded_dirs)
+        write_plan(plan)
+        assert "IncludedMove/old.md" in load_state(state_path)["files"]
+        shutil.move(str(move_source / "old.md"), str(excluded_small / "moved.md"))
+        excluded_plan = build_plan(root, state_path, migrate=True, excluded_dirs=excluded_dirs)
+        preview = exclusion_preview(excluded_plan)
+        assert any(entry["source_note"] == "IncludedMove/old.md" for entry in preview["note_entries"])
+        write_plan(excluded_plan)
+        assert "IncludedMove/old.md" not in load_state(state_path)["files"]
+        assert "IncludedMove/old.md" not in root_index_path.read_text(encoding="utf-8")
 
         validation = validate(root, "", include_gitignored=False, excluded_dirs=excluded_dirs)
         assert not validation["index_candidates"]
