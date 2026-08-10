@@ -2008,6 +2008,33 @@ def prune_targets_from_notes_block(text: str, index_rel: str, targets: set[str])
     return "\n".join(output) + ("\n" if text.endswith("\n") else ""), removed
 
 
+def prune_targets_from_children_block(text: str, index_rel: str, targets: set[str]) -> tuple[str, int]:
+    lines = text.splitlines()
+    output: list[str] = []
+    inside_children = False
+    removed = 0
+
+    for line in lines:
+        if line == BEGIN_TEMPLATE.format(name="children"):
+            inside_children = True
+            output.append(line)
+            continue
+        if line == END_TEMPLATE.format(name="children"):
+            inside_children = False
+            output.append(line)
+            continue
+        if inside_children:
+            match = BULLET_RE.match(line) or ENTRY_RE.match(line)
+            if match:
+                target = resolve_markdown_link(index_rel, match.group("link"))
+                if target in targets:
+                    removed += 1
+                    continue
+        output.append(line)
+
+    return "\n".join(output) + ("\n" if text.endswith("\n") else ""), removed
+
+
 def prune_missing_entries(root: Path, state_path: Path, paths: set[str], *, write: bool) -> dict[str, Any]:
     state = load_state(state_path)
     files = dict(state.get("files", {}))
@@ -2033,10 +2060,12 @@ def prune_missing_entries(root: Path, state_path: Path, paths: set[str], *, writ
 
     updates: dict[str, str] = {}
     removed = 0
+    missing_owner_indexes: set[str] = set()
     for index_rel, index_targets in sorted(by_index.items()):
         index_path = rel_to_path(root, index_rel)
         if not index_path.exists():
-            raise RuntimeError(f"missing_owner_index: {index_rel}")
+            missing_owner_indexes.add(index_rel)
+            continue
         text = index_path.read_text(encoding="utf-8", errors="replace")
         updated, count = prune_targets_from_notes_block(text, index_rel, index_targets)
         if count != len(index_targets):
@@ -2046,12 +2075,28 @@ def prune_missing_entries(root: Path, state_path: Path, paths: set[str], *, writ
         if updated != text:
             updates[index_rel] = updated
 
+    if missing_owner_indexes:
+        actual_index_paths = collect_index_paths(root, "", include_gitignored=False)
+        for index_rel in sorted(actual_index_paths):
+            text = updates.get(index_rel)
+            if text is None:
+                text = rel_to_path(root, index_rel).read_text(encoding="utf-8", errors="replace")
+            updated, count = prune_targets_from_children_block(text, index_rel, missing_owner_indexes)
+            removed += count
+            if updated != text:
+                updates[index_rel] = updated
+
     if write:
         for index_rel, text in updates.items():
             write_text_atomic(rel_to_path(root, index_rel), text)
         for rel in targets:
             files.pop(rel, None)
         state["files"] = {rel: files[rel] for rel in sorted(files)}
+        indexes = dict(state.get("indexes", {}))
+        for index_rel in missing_owner_indexes:
+            if not any(record.get("owner_index") == index_rel for record in files.values()):
+                indexes.pop(index_rel, None)
+        state["indexes"] = {rel: indexes[rel] for rel in sorted(indexes)}
         state["generated_at"] = now_iso()
         write_json_atomic(state_path, state)
 
@@ -2059,6 +2104,8 @@ def prune_missing_entries(root: Path, state_path: Path, paths: set[str], *, writ
         "requested": len(targets),
         "removed": removed,
         "index_updates": len(updates),
+        "missing_owner_indexes": sorted(missing_owner_indexes),
+        "state_removed": len(targets),
         "paths": sorted(targets),
         "high_confidence_move_candidates": candidates,
     }
@@ -2193,6 +2240,23 @@ def run_self_test() -> None:
         write_plan(plan)
         text = (a / INDEX_FILENAME).read_text(encoding="utf-8")
         assert "old.md" not in text and "missing-peer.md" not in text
+
+        missing_owner = root / "MissingOwner"
+        missing_owner.mkdir()
+        (missing_owner / "vanished.md").write_text("vanished\n", encoding="utf-8")
+        (missing_owner / INDEX_FILENAME).write_text("# MissingOwner\n", encoding="utf-8")
+        plan = build_plan(root, state_path, migrate=True)
+        write_plan(plan)
+        missing_owner_index = "MissingOwner/内容索引.md"
+        assert missing_owner_index in (root / INDEX_FILENAME).read_text(encoding="utf-8")
+        (missing_owner / "vanished.md").unlink()
+        (missing_owner / INDEX_FILENAME).unlink()
+        missing_owner_plan = build_plan(root, state_path, migrate=True)
+        write_json_atomic(state_path, state_from_plan(missing_owner_plan))
+        result = prune_missing_entries(root, state_path, {"MissingOwner/vanished.md"}, write=True)
+        assert result["missing_owner_indexes"] == [missing_owner_index]
+        assert "MissingOwner/vanished.md" not in load_state(state_path)["files"]
+        assert missing_owner_index not in (root / INDEX_FILENAME).read_text(encoding="utf-8")
 
         c = root / "B" / "C"
         c.mkdir(parents=True)
