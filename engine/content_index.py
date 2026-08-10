@@ -230,6 +230,11 @@ class Plan:
     index_creates: set[str]
     warnings: list[str]
     index_candidates: set[str] = dataclasses.field(default_factory=set)
+    excluded_dirs: tuple[str, ...] = ()
+    index_deletes: set[str] = dataclasses.field(default_factory=set)
+    excluded_note_entries: set[tuple[str, str]] = dataclasses.field(default_factory=set)
+    excluded_child_entries: set[tuple[str, str]] = dataclasses.field(default_factory=set)
+    excluded_state_files: set[str] = dataclasses.field(default_factory=set)
 
 
 def now_iso() -> str:
@@ -290,6 +295,26 @@ def is_under_scope(rel: str, scope_rel: str) -> bool:
     if not scope_rel:
         return True
     return rel == scope_rel or rel.startswith(scope_rel.rstrip("/") + "/")
+
+
+def normalize_excluded_dirs(root: Path, values: Iterable[str]) -> tuple[str, ...]:
+    normalized: list[str] = []
+    for value in values:
+        rel = normalize_rel_string(value)
+        if not rel:
+            raise ValueError("--exclude cannot be the vault root")
+        path = rel_to_path(root, rel)
+        if not path.is_dir():
+            raise ValueError(f"excluded folder does not exist: {rel}")
+        if any(is_under_scope(rel, existing) for existing in normalized):
+            continue
+        normalized = [existing for existing in normalized if not is_under_scope(existing, rel)]
+        normalized.append(rel)
+    return tuple(sorted(normalized, key=lambda value: (value.casefold(), value)))
+
+
+def is_excluded(rel: str, excluded_dirs: Iterable[str]) -> bool:
+    return any(is_under_scope(rel, excluded_dir) for excluded_dir in excluded_dirs)
 
 
 def index_is_under_scope(index_rel: str, scope_rel: str) -> bool:
@@ -740,19 +765,55 @@ def build_plan(
     create_indexes: bool = True,
     prune_missing: bool = False,
     prune_missing_paths: set[str] | None = None,
+    excluded_dirs: tuple[str, ...] = (),
 ) -> Plan:
     old_state = load_state(state_path)
     old_files: dict[str, Any] = old_state.get("files", {})
-    all_note_paths = collect_note_paths(root, include_gitignored=include_gitignored)
-    actual_index_paths = collect_index_paths(root, "", include_gitignored)
+    all_index_paths = collect_index_paths(root, "", include_gitignored)
+    index_deletes = {
+        index_rel
+        for index_rel in all_index_paths
+        if is_excluded(dir_rel_for_index(index_rel), excluded_dirs)
+    }
+    actual_index_paths = all_index_paths - index_deletes
+    all_note_paths = {
+        rel
+        for rel in collect_note_paths(root, include_gitignored=include_gitignored)
+        if not is_excluded(rel, excluded_dirs)
+    }
     topology = build_index_topology(all_note_paths, actual_index_paths)
-    current_files = collect_current_files(root, old_state, scope_rel, include_gitignored)
+    current_files = {
+        rel: record
+        for rel, record in collect_current_files(root, old_state, scope_rel, include_gitignored).items()
+        if not is_excluded(rel, excluded_dirs)
+    }
     parsed_note_entries, parsed_child_entries = parse_all_index_entries(root, actual_index_paths)
+    all_parsed_note_entries, all_parsed_child_entries = parse_all_index_entries(root, all_index_paths)
+    excluded_note_entries = {
+        (entry.index_rel, entry.target_rel)
+        for entries in all_parsed_note_entries.values()
+        for entry in entries
+        if entry.index_rel not in index_deletes and is_excluded(entry.target_rel, excluded_dirs)
+    }
+    excluded_child_entries = {
+        (entry.index_rel, entry.target_rel)
+        for entries in all_parsed_child_entries.values()
+        for entry in entries
+        if entry.index_rel not in index_deletes
+        and is_excluded(dir_rel_for_index(entry.target_rel), excluded_dirs)
+    }
+    excluded_state_files = {
+        rel for rel in old_files if is_excluded(rel, excluded_dirs)
+    }
     current_paths = set(current_files)
     indexed_current = set(parsed_note_entries) & current_paths
 
     if old_files:
-        scoped_old = {rel for rel in old_files if is_under_scope(rel, scope_rel)}
+        scoped_old = {
+            rel
+            for rel in old_files
+            if is_under_scope(rel, scope_rel) and not is_excluded(rel, excluded_dirs)
+        }
         new_files = current_paths - set(old_files) - indexed_current
         missing_files = scoped_old - current_paths
         changed_files = {
@@ -904,6 +965,8 @@ def build_plan(
         create_indexes=create_indexes,
         pruned_missing_by_index=pruned_missing_by_index,
         selected_index_paths=topology.selected_indexes,
+        excluded_note_targets={target for _owner, target in excluded_note_entries},
+        excluded_child_targets={target for _owner, target in excluded_child_entries},
     )
 
     return Plan(
@@ -926,6 +989,11 @@ def build_plan(
         index_creates=index_creates,
         warnings=warnings,
         index_candidates=index_candidates,
+        excluded_dirs=excluded_dirs,
+        index_deletes=index_deletes,
+        excluded_note_entries=excluded_note_entries,
+        excluded_child_entries=excluded_child_entries,
+        excluded_state_files=excluded_state_files,
     )
 
 
@@ -964,6 +1032,8 @@ def build_index_updates(
     create_indexes: bool,
     pruned_missing_by_index: dict[str, set[str]],
     selected_index_paths: set[str],
+    excluded_note_targets: set[str],
+    excluded_child_targets: set[str],
 ) -> tuple[dict[str, str], set[str], list[str]]:
     files_by_index: dict[str, list[FileRecord]] = {}
     for record in files.values():
@@ -1022,8 +1092,9 @@ def build_index_updates(
             index_rel,
             note_targets={record.rel for record in notes}
             | descendant_note_targets
-            | pruned_missing_by_index.get(index_rel, set()),
-            child_targets=set(children),
+            | pruned_missing_by_index.get(index_rel, set())
+            | excluded_note_targets,
+            child_targets=set(children) | excluded_child_targets,
         )
 
         if text != original_text:
@@ -1295,13 +1366,13 @@ def state_from_plan(plan: Plan) -> dict[str, Any]:
     if plan.scope_rel:
         old_files = dict(plan.old_state.get("files", {}))
         for rel in list(old_files):
-            if is_under_scope(rel, plan.scope_rel):
+            if is_under_scope(rel, plan.scope_rel) or is_excluded(rel, plan.excluded_dirs):
                 old_files.pop(rel, None)
         old_files.update(files)
 
         old_indexes = dict(plan.old_state.get("indexes", {}))
         for rel in list(old_indexes):
-            if index_is_under_scope(rel, plan.scope_rel):
+            if index_is_under_scope(rel, plan.scope_rel) or rel in plan.index_deletes:
                 old_indexes.pop(rel, None)
         old_indexes.update(indexes)
 
@@ -1374,6 +1445,8 @@ def write_plan(plan: Plan, *, allow_large_todo_reset: bool = False) -> None:
     assert_safe_to_write(plan, allow_large_todo_reset=allow_large_todo_reset)
     for index_rel, text in sorted(plan.index_text_updates.items()):
         write_text_atomic(rel_to_path(plan.root, index_rel), text)
+    for index_rel in sorted(plan.index_deletes):
+        rel_to_path(plan.root, index_rel).unlink()
     write_json_atomic(plan.state_path, state_from_plan(plan))
 
 
@@ -1390,6 +1463,10 @@ def summarize_plan(plan: Plan) -> dict[str, int]:
         "index_updates": len(plan.index_text_updates),
         "index_creates": len(plan.index_creates),
         "index_candidates": len(plan.index_candidates),
+        "index_deletes": len(plan.index_deletes),
+        "excluded_note_entries": len(plan.excluded_note_entries),
+        "excluded_child_entries": len(plan.excluded_child_entries),
+        "excluded_state_files": len(plan.excluded_state_files),
         "warnings": len(plan.warnings),
         "todo": sum(1 for record in plan.files.values() if record.summary_status == "todo"),
         "review": sum(1 for record in plan.files.values() if record.summary_status == "review"),
@@ -1414,6 +1491,7 @@ def print_plan_summary(plan: Plan, *, show_paths: bool = False) -> None:
                 print(f"  {old} -> {new}")
         print_path_group("index updates", sorted(plan.index_text_updates))
         print_path_group("index candidates", sorted(plan.index_candidates))
+        print_path_group("index deletes", sorted(plan.index_deletes))
     if plan.warnings:
         print("warnings:")
         for warning in plan.warnings[:50]:
@@ -1432,16 +1510,51 @@ def print_path_group(title: str, paths: list[str]) -> None:
         print(f"  ... {len(paths) - 50} more")
 
 
+def exclusion_preview(plan: Plan) -> dict[str, Any]:
+    return {
+        "cleanup_required": bool(
+            plan.index_deletes
+            or plan.excluded_note_entries
+            or plan.excluded_child_entries
+            or plan.excluded_state_files
+        ),
+        "excluded_dirs": list(plan.excluded_dirs),
+        "index_deletes": sorted(plan.index_deletes),
+        "note_entries": [
+            {"owner_index": owner, "source_note": target}
+            for owner, target in sorted(plan.excluded_note_entries)
+        ],
+        "child_entries": [
+            {"owner_index": owner, "child_index": target}
+            for owner, target in sorted(plan.excluded_child_entries)
+        ],
+        "state_files": sorted(plan.excluded_state_files),
+    }
+
+
 def validate(
     root: Path,
     scope_rel: str,
     *,
     include_gitignored: bool,
+    excluded_dirs: tuple[str, ...] = (),
 ) -> dict[str, Any]:
     old_state = load_state(root / STATE_REL)
-    current_files = collect_current_files(root, old_state, scope_rel, include_gitignored)
-    all_note_paths = collect_note_paths(root, include_gitignored=include_gitignored)
-    index_paths = collect_index_paths(root, "", include_gitignored)
+    current_files = {
+        rel: record
+        for rel, record in collect_current_files(root, old_state, scope_rel, include_gitignored).items()
+        if not is_excluded(rel, excluded_dirs)
+    }
+    all_note_paths = {
+        rel
+        for rel in collect_note_paths(root, include_gitignored=include_gitignored)
+        if not is_excluded(rel, excluded_dirs)
+    }
+    index_paths = {
+        rel
+        for rel in collect_index_paths(root, "", include_gitignored)
+        if not is_excluded(dir_rel_for_index(rel), excluded_dirs)
+    }
     topology = build_index_topology(all_note_paths, index_paths)
     note_entries, child_entries = parse_all_index_entries(root, index_paths)
     current_paths = set(current_files)
@@ -2441,6 +2554,12 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     parser.add_argument("--state", default=STATE_REL, help="State JSON path, relative to root by default.")
     parser.add_argument("--scope", default="", help="Optional relative folder scope.")
     parser.add_argument(
+        "--exclude",
+        action="append",
+        default=[],
+        help="Relative folder to exclude from all content indexes. May be repeated.",
+    )
+    parser.add_argument(
         "--include-gitignored",
         action="store_true",
         help="Include gitignored notes. Use only for local/private maintenance.",
@@ -2477,6 +2596,9 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     check_cmd = sub.add_parser("check-indexes")
     check_cmd.add_argument("--show-paths", action="store_true")
     check_cmd.add_argument("--json", action="store_true")
+
+    preview_cmd = sub.add_parser("preview-exclusions")
+    preview_cmd.add_argument("--json", action="store_true")
 
     todo_cmd = sub.add_parser("todo")
     todo_cmd.add_argument("--write", action="store_true")
@@ -2515,14 +2637,27 @@ def main(argv: list[str] | None = None) -> int:
             state_path.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(legacy_state_path, state_path)
     scope_rel = normalize_rel_string(args.scope)
+    try:
+        excluded_dirs = normalize_excluded_dirs(root, args.exclude)
+    except ValueError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
 
     if args.command == "self-test":
         run_self_test()
         return 0
 
     if args.command == "check-indexes":
-        note_paths = collect_note_paths(root, include_gitignored=args.include_gitignored)
-        actual_index_paths = collect_index_paths(root, "", args.include_gitignored)
+        note_paths = {
+            rel
+            for rel in collect_note_paths(root, include_gitignored=args.include_gitignored)
+            if not is_excluded(rel, excluded_dirs)
+        }
+        actual_index_paths = {
+            rel
+            for rel in collect_index_paths(root, "", args.include_gitignored)
+            if not is_excluded(dir_rel_for_index(rel), excluded_dirs)
+        }
         topology = build_index_topology(note_paths, actual_index_paths)
         candidates = sorted(
             rel for rel in topology.candidates if index_is_under_scope(rel, scope_rel)
@@ -2556,6 +2691,31 @@ def main(argv: list[str] | None = None) -> int:
                 print_path_group("index candidates", candidates)
         return 0
 
+    if args.command == "preview-exclusions":
+        plan = build_plan(
+            root,
+            state_path,
+            scope_rel,
+            include_gitignored=args.include_gitignored,
+            excluded_dirs=excluded_dirs,
+        )
+        preview = exclusion_preview(plan)
+        if args.json:
+            print(json.dumps(preview, ensure_ascii=False, indent=2))
+        else:
+            print("content-index exclusion preview")
+            print(f"cleanup_required: {'yes' if preview['cleanup_required'] else 'no'}")
+            print_path_group("index deletes", preview["index_deletes"])
+            print_path_group(
+                "note entry removals",
+                [f"{entry['owner_index']} -> {entry['source_note']}" for entry in preview["note_entries"]],
+            )
+            print_path_group(
+                "child entry removals",
+                [f"{entry['owner_index']} -> {entry['child_index']}" for entry in preview["child_entries"]],
+            )
+        return 0
+
     if args.command in {"scan", "sync"}:
         plan = build_plan(
             root,
@@ -2565,14 +2725,21 @@ def main(argv: list[str] | None = None) -> int:
             migrate=args.migrate,
             create_indexes=not args.no_create_indexes,
             prune_missing=args.prune_missing,
+            excluded_dirs=excluded_dirs,
         )
         print_plan_summary(plan, show_paths=args.show_paths)
         if args.command == "sync":
             if args.write:
-                if args.only_if_index_candidate and not plan.index_candidates:
+                if args.only_if_index_candidate and not plan.index_candidates and not exclusion_preview(plan)["cleanup_required"]:
                     print("written: no")
                     print("skipped: no_index_candidate")
                     return 0
+                if scope_rel and exclusion_preview(plan)["cleanup_required"]:
+                    print(
+                        "error: exclusion_cleanup_requires_full_sync: rerun without --scope",
+                        file=sys.stderr,
+                    )
+                    return 2
                 try:
                     write_plan(plan, allow_large_todo_reset=args.allow_large_todo_reset)
                 except RuntimeError as exc:
@@ -2591,7 +2758,12 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     if args.command == "validate":
-        result = validate(root, scope_rel, include_gitignored=args.include_gitignored)
+        result = validate(
+            root,
+            scope_rel,
+            include_gitignored=args.include_gitignored,
+            excluded_dirs=excluded_dirs,
+        )
         print_validation(result, show_paths=args.show_paths)
         failures = (
             len(result["index_candidates"])

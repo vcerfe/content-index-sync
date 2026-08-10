@@ -1,4 +1,4 @@
-const { ItemView, Modal, Notice, Plugin, PluginSettingTab, Setting } = require("obsidian");
+const { ItemView, Modal, Notice, Plugin, PluginSettingTab, Setting, TFolder } = require("obsidian");
 const { spawn } = require("child_process");
 const fs = require("fs");
 const path = require("path");
@@ -44,6 +44,7 @@ const DEFAULT_SETTINGS = {
   tasksPath: ".obsidian/plugins/content-index-sync/runtime/tasks.json",
   logPath: ".obsidian/plugins/content-index-sync/runtime/obsidian-plugin.log",
   fileOpenMode: "replace",
+  excludeFolders: [],
   lastAutoRunDate: "",
   lastRunAt: "",
   lastStatus: "not_run",
@@ -187,7 +188,7 @@ module.exports = class ContentIndexSyncPlugin extends Plugin {
     }
     this.settings.lastAutoRunDate = today;
     await this.saveSettings();
-    await this.runScript(this.settings.dailyArgs, {
+    await this.runSyncWithExclusionCheck(this.settings.dailyArgs, {
       label: "每日内容索引同步",
       showSuccessModal: false,
       showFailureModal: true
@@ -196,7 +197,11 @@ module.exports = class ContentIndexSyncPlugin extends Plugin {
   }
 
   queueAutomaticIndexCheck(filePath) {
-    if (!this.settings.autoCheckIndexes || !isIndexRelevantMarkdownPath(filePath)) {
+    if (
+      !this.settings.autoCheckIndexes
+      || !isIndexRelevantMarkdownPath(filePath)
+      || isPathExcluded(filePath, this.settings.excludeFolders)
+    ) {
       return;
     }
     this.pendingAutoCheckPaths.add(normalizeVaultPath(filePath));
@@ -227,7 +232,7 @@ module.exports = class ContentIndexSyncPlugin extends Plugin {
     }
     this.pendingAutoCheckPaths.clear();
     this.autoCheckRerun = false;
-    return this.runScript(this.settings.autoCheckArgs, {
+    return this.runSyncWithExclusionCheck(this.settings.autoCheckArgs, {
       label,
       showStartNotice: false,
       showSuccessNotice: false,
@@ -237,7 +242,7 @@ module.exports = class ContentIndexSyncPlugin extends Plugin {
   }
 
   async runManualSync() {
-    await this.runScript(this.settings.manualArgs, {
+    await this.runSyncWithExclusionCheck(this.settings.manualArgs, {
       label: "内容索引同步",
       showSuccessModal: false,
       showFailureModal: true
@@ -266,11 +271,11 @@ module.exports = class ContentIndexSyncPlugin extends Plugin {
     const args = folder
       ? `--scope ${quoteCommandArg(normalizeVaultPath(folder))} ${this.settings.manualArgs}`
       : this.settings.manualArgs;
-    await this.runScript(args, {
+    await this.runSyncWithExclusionCheck(args, {
       label,
       showSuccessModal: true,
       showFailureModal: true
-    });
+    }, true);
   }
 
   confirmResetAllSummaries() {
@@ -362,6 +367,58 @@ module.exports = class ContentIndexSyncPlugin extends Plugin {
     ).open();
   }
 
+  excludedFolderArgs() {
+    return normalizeExcludedFolders(this.settings.excludeFolders).flatMap((folder) => ["--exclude", folder]);
+  }
+
+  async getExclusionPreview() {
+    const folders = normalizeExcludedFolders(this.settings.excludeFolders);
+    if (!folders.length) {
+      return { cleanup_required: false };
+    }
+    const vaultPath = this.getVaultPath();
+    const args = [
+      this.settings.scriptPath,
+      ...this.excludedFolderArgs(),
+      "preview-exclusions",
+      "--json"
+    ];
+    const result = await spawnProcess(this.settings.pythonCommand, args, vaultPath);
+    if (result.exitCode !== 0) {
+      const output = [result.stdout, result.stderr].filter(Boolean).join("\n").trim();
+      throw new Error(output || `退出码：${result.exitCode}`);
+    }
+    try {
+      return JSON.parse(result.stdout);
+    } catch (error) {
+      throw new Error(`排除清理预览无法解析：${error.message}`);
+    }
+  }
+
+  async runSyncWithExclusionCheck(argString, options, scoped = false) {
+    let preview;
+    try {
+      preview = await this.getExclusionPreview();
+    } catch (error) {
+      new Notice(`${options.label}无法检查排除目录：${error.message}`, 10000);
+      if (options.showFailureModal) {
+        new OutputModal(this.app, `${options.label}失败`, String(error.stack || error)).open();
+      }
+      return false;
+    }
+    if (!preview.cleanup_required) {
+      return this.runScript(argString, options);
+    }
+    if (scoped) {
+      new Notice("排除目录仍有待清理的内容索引。请使用“同步内容索引”完成全量清理。", 8000);
+      return false;
+    }
+    new ExclusionCleanupModal(this.app, preview, async () => {
+      await this.runScript(argString, options);
+    }).open();
+    return false;
+  }
+
   async runScript(argString, options) {
     if (this.isRunning) {
       new Notice("内容索引任务正在运行。", 4000);
@@ -376,7 +433,7 @@ module.exports = class ContentIndexSyncPlugin extends Plugin {
       return false;
     }
 
-    const args = [this.settings.scriptPath, ...splitCommandLine(argString)];
+    const args = [this.settings.scriptPath, ...this.excludedFolderArgs(), ...splitCommandLine(argString)];
     const commandText = `${this.settings.pythonCommand} ${args.join(" ")}`;
     const scriptPath = vaultRelToFsPath(vaultPath, this.settings.scriptPath);
     if (!fs.existsSync(scriptPath)) {
@@ -654,6 +711,38 @@ class ContentIndexSyncSettingTab extends PluginSettingTab {
           await this.plugin.saveSettings();
         })
       );
+
+    containerEl.createEl("h3", { text: "内容索引排除" });
+    new Setting(containerEl)
+      .setName("排除文件夹")
+      .setDesc("所选文件夹及其全部子文件夹不参与内容索引。首次同步会列出并确认要删除的旧索引和祖先入口。")
+      .addButton((button) =>
+        button.setButtonText("添加文件夹").onClick(() => {
+          new FolderPickerModal(this.app, async (folder) => {
+            this.plugin.settings.excludeFolders = normalizeExcludedFolders([
+              ...this.plugin.settings.excludeFolders,
+              folder
+            ]);
+            await this.plugin.saveSettings();
+            this.display();
+          }).open();
+        })
+      );
+
+    for (const folder of normalizeExcludedFolders(this.plugin.settings.excludeFolders)) {
+      new Setting(containerEl)
+        .setName(folder)
+        .setDesc("该文件夹及其后代不会进入内容索引。")
+        .addButton((button) =>
+          button.setButtonText("移除").setWarning().onClick(async () => {
+            this.plugin.settings.excludeFolders = this.plugin.settings.excludeFolders.filter(
+              (value) => normalizeVaultPath(value) !== folder
+            );
+            await this.plugin.saveSettings();
+            this.display();
+          })
+        );
+    }
 
     new Setting(containerEl)
       .setName("文件变化检查延迟")
@@ -1030,6 +1119,61 @@ class ConfirmModal extends Modal {
   }
 }
 
+class FolderPickerModal extends Modal {
+  constructor(app, onSelect) {
+    super(app);
+    this.onSelect = onSelect;
+  }
+
+  onOpen() {
+    const { contentEl } = this;
+    contentEl.empty();
+    contentEl.createEl("h2", { text: "选择要排除的文件夹" });
+    contentEl.createEl("p", { text: "仓库根目录不能排除。" });
+    const tree = contentEl.createDiv({ cls: "content-index-sync-folder-tree" });
+    const folders = this.app.vault
+      .getAllLoadedFiles()
+      .filter((file) => file instanceof TFolder && file.path)
+      .sort((a, b) => a.path.localeCompare(b.path));
+    for (const folder of folders) {
+      const depth = folder.path.split("/").length - 1;
+      const button = tree.createEl("button", {
+        text: folder.name,
+        cls: "content-index-sync-folder-choice"
+      });
+      button.style.marginLeft = `${depth * 16}px`;
+      button.onclick = async () => {
+        this.close();
+        await this.onSelect(normalizeVaultPath(folder.path));
+      };
+    }
+  }
+}
+
+class ExclusionCleanupModal extends Modal {
+  constructor(app, preview, onConfirm) {
+    super(app);
+    this.preview = preview;
+    this.onConfirm = onConfirm;
+  }
+
+  onOpen() {
+    const { contentEl } = this;
+    contentEl.empty();
+    contentEl.createEl("h2", { text: "确认清理已排除文件夹的内容索引" });
+    const body = contentEl.createEl("pre", { cls: "content-index-sync-output" });
+    body.setText(formatExclusionCleanupPreview(this.preview));
+    const actions = contentEl.createDiv({ cls: "content-index-sync-toolbar" });
+    actions.createEl("button", { text: "取消" }).onclick = () => this.close();
+    const confirm = actions.createEl("button", { text: "确认清理" });
+    confirm.addClass("mod-warning");
+    confirm.onclick = async () => {
+      this.close();
+      await this.onConfirm();
+    };
+  }
+}
+
 function spawnProcess(command, args, cwd) {
   return new Promise((resolve, reject) => {
     const child = spawn(command, args, {
@@ -1164,6 +1308,69 @@ function normalizeVaultPath(value) {
   return String(value || "").trim().replace(/\\/g, "/").replace(/^\.\/+/, "");
 }
 
+function normalizeExcludedFolders(values) {
+  const folders = Array.isArray(values) ? values : [];
+  const normalized = [];
+  for (const value of folders) {
+    const folder = normalizeVaultPath(value).replace(/\/+$/, "");
+    if (!folder || folder === "." || folder.split("/").includes("..")) {
+      continue;
+    }
+    if (normalized.some((existing) => folder === existing || folder.startsWith(`${existing}/`))) {
+      continue;
+    }
+    for (let index = normalized.length - 1; index >= 0; index -= 1) {
+      if (normalized[index].startsWith(`${folder}/`)) {
+        normalized.splice(index, 1);
+      }
+    }
+    normalized.push(folder);
+  }
+  return normalized.sort((a, b) => a.localeCompare(b));
+}
+
+function isPathExcluded(filePath, excludedFolders) {
+  const normalized = normalizeVaultPath(filePath);
+  return normalizeExcludedFolders(excludedFolders).some(
+    (folder) => normalized === folder || normalized.startsWith(`${folder}/`)
+  );
+}
+
+function formatExclusionCleanupPreview(preview) {
+  const sections = [
+    "以下更改会在确认后执行。取消不会写入任何索引或运行时状态。",
+    "",
+    "将删除的内容索引："
+  ];
+  appendPreviewPaths(sections, preview.index_deletes || [], "- ");
+  sections.push("", "将移除的笔记条目：");
+  appendPreviewPaths(
+    sections,
+    (preview.note_entries || []).map((entry) => `${entry.owner_index} -> ${entry.source_note}`),
+    "- "
+  );
+  sections.push("", "将移除的子索引入口：");
+  appendPreviewPaths(
+    sections,
+    (preview.child_entries || []).map((entry) => `${entry.owner_index} -> ${entry.child_index}`),
+    "- "
+  );
+  if ((preview.state_files || []).length) {
+    sections.push("", `将移除 ${preview.state_files.length} 条已排除笔记的运行时状态。`);
+  }
+  return sections.join("\n");
+}
+
+function appendPreviewPaths(lines, paths, prefix) {
+  if (!paths.length) {
+    lines.push("- 无");
+    return;
+  }
+  for (const path of paths) {
+    lines.push(`${prefix}${path}`);
+  }
+}
+
 function isIndexRelevantMarkdownPath(filePath) {
   const normalized = normalizeVaultPath(filePath);
   if (
@@ -1240,6 +1447,15 @@ function migrateLegacySettings(settings) {
   }
   if (normalizeFileOpenMode(settings.fileOpenMode) !== settings.fileOpenMode) {
     settings.fileOpenMode = DEFAULT_SETTINGS.fileOpenMode;
+    changed = true;
+  }
+  const normalizedExcludedFolders = normalizeExcludedFolders(settings.excludeFolders);
+  if (
+    !Array.isArray(settings.excludeFolders)
+    || normalizedExcludedFolders.length !== settings.excludeFolders.length
+    || normalizedExcludedFolders.some((folder, index) => folder !== settings.excludeFolders[index])
+  ) {
+    settings.excludeFolders = normalizedExcludedFolders;
     changed = true;
   }
 
