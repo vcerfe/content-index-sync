@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import copy
 import dataclasses
 import datetime as dt
 import fnmatch
@@ -25,6 +26,7 @@ INDEX_FILENAME = "内容索引.md"
 STATE_REL = ".obsidian/plugins/content-index-sync/runtime/state.json"
 TODO_REL = ".obsidian/plugins/content-index-sync/runtime/TODO.md"
 TASKS_REL = ".obsidian/plugins/content-index-sync/runtime/tasks.json"
+BACKUPS_REL = ".obsidian/plugins/content-index-sync/runtime/backups"
 LEGACY_STATE_REL = ".content-index/runtime/state.json"
 
 BEGIN_TEMPLATE = "<!-- INDEX:BEGIN {name} -->"
