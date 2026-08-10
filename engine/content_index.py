@@ -1076,6 +1076,7 @@ def build_index_updates(
                     children,
                     parsed_child_entries,
                     selected_index_paths=selected_index_paths,
+                    excluded_child_targets=excluded_child_targets,
                 ),
             ),
             ("notes", render_notes_block(index_rel, notes, parsed_note_entries)),
@@ -1194,12 +1195,14 @@ def render_children_block(
     parsed_child_entries: dict[str, list[IndexEntry]],
     *,
     selected_index_paths: set[str] | None = None,
+    excluded_child_targets: set[str] | None = None,
 ) -> str:
     lines = []
+    excluded_child_targets = excluded_child_targets or set()
     existing_order = order_from_entry_list(entries_in_index(parsed_child_entries, index_rel))
     existing_targets = set(child_index_rels)
     for entry in entries_in_index(parsed_child_entries, index_rel):
-        if entry.target_rel in existing_targets:
+        if entry.target_rel in existing_targets or entry.target_rel in excluded_child_targets:
             continue
         if (
             rel_to_path(root, entry.target_rel).exists()
@@ -2463,7 +2466,47 @@ def run_self_test() -> None:
         text = (manual_parent / INDEX_FILENAME).read_text(encoding="utf-8")
         assert "- [IgnoredChild](IgnoredChild/内容索引.md)（2 篇）：manual child summary" in text
 
-        validation = validate(root, "", include_gitignored=False)
+        excluded = root / "Excluded"
+        excluded.mkdir()
+        for idx in range(5):
+            (excluded / f"n{idx}.md").write_text(f"excluded {idx}\n", encoding="utf-8")
+        plan = build_plan(root, state_path, migrate=True)
+        write_plan(plan)
+        excluded_index = "Excluded/内容索引.md"
+        assert (excluded / INDEX_FILENAME).exists()
+
+        excluded_dirs = normalize_excluded_dirs(root, ["Excluded"])
+        excluded_plan = build_plan(root, state_path, migrate=True, excluded_dirs=excluded_dirs)
+        preview = exclusion_preview(excluded_plan)
+        assert preview["cleanup_required"]
+        assert preview["index_deletes"] == [excluded_index]
+        assert any(entry["child_index"] == excluded_index for entry in preview["child_entries"])
+        assert {entry["source_note"] for entry in preview["note_entries"]} == set()
+        assert excluded_index not in excluded_plan.actual_index_paths
+        assert INDEX_FILENAME in excluded_plan.index_paths
+        assert excluded_index not in excluded_plan.indexes[INDEX_FILENAME]["children"]
+        assert INDEX_FILENAME in excluded_plan.index_text_updates
+        write_plan(excluded_plan)
+        assert not (excluded / INDEX_FILENAME).exists()
+        root_text = root_index_path.read_text(encoding="utf-8")
+        assert excluded_index not in root_text
+        excluded_state = load_state(state_path)
+        assert not any(rel.startswith("Excluded/") for rel in excluded_state["files"])
+
+        excluded_small = root / "ExcludedSmall"
+        excluded_small.mkdir()
+        (excluded_small / "small.md").write_text("excluded small\n", encoding="utf-8")
+        plan = build_plan(root, state_path, migrate=True, excluded_dirs=excluded_dirs)
+        write_plan(plan)
+        assert "ExcludedSmall/small.md" in root_index_path.read_text(encoding="utf-8")
+        excluded_dirs = normalize_excluded_dirs(root, ["Excluded", "ExcludedSmall"])
+        excluded_plan = build_plan(root, state_path, migrate=True, excluded_dirs=excluded_dirs)
+        preview = exclusion_preview(excluded_plan)
+        assert any(entry["source_note"] == "ExcludedSmall/small.md" for entry in preview["note_entries"])
+        write_plan(excluded_plan)
+        assert "ExcludedSmall/small.md" not in root_index_path.read_text(encoding="utf-8")
+
+        validation = validate(root, "", include_gitignored=False, excluded_dirs=excluded_dirs)
         assert not validation["index_candidates"]
         assert not validation["coverage_missing"]
         assert not validation["duplicate_coverage"]
