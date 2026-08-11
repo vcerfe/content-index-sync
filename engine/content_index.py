@@ -38,6 +38,7 @@ MISSING_MARKER = "INDEX_MISSING"
 MOVED_MARKER = "INDEX_MOVED?"
 PRIVATE_MARKER = "INDEX_PRIVATE"
 MAX_INDEX_ENTRIES = 4
+MAX_NOTE_LIFT = 2
 LARGE_TODO_RESET_LIMIT = 25
 LARGE_TODO_RESET_RATIO = 0.1
 KNOWN_MARKERS = (
@@ -505,14 +506,30 @@ def ancestor_dirs(dir_rel: str) -> Iterable[str]:
         current = parent_rel(current)
 
 
+def directory_depth(dir_rel: str) -> int:
+    normalized = normalize_rel_string(dir_rel)
+    return len(PurePosixPath(normalized).parts) if normalized else 0
+
+
+def note_lift(note_rel: str, index_rel: str) -> int:
+    note_dir = parent_rel(note_rel)
+    index_dir = dir_rel_for_index(index_rel)
+    if not is_under_scope(note_dir, index_dir):
+        raise ValueError(f"index is not an ancestor of note: {index_rel} -> {note_rel}")
+    return directory_depth(note_dir) - directory_depth(index_dir)
+
+
 def build_index_topology(
     note_paths: set[str],
     actual_index_paths: set[str],
     *,
     max_entries: int = MAX_INDEX_ENTRIES,
+    max_note_lift: int = MAX_NOTE_LIFT,
 ) -> IndexTopology:
     if max_entries < 1:
         raise ValueError("max_entries must be at least 1")
+    if max_note_lift < 0:
+        raise ValueError("max_note_lift must be non-negative")
 
     direct_notes_by_dir: dict[str, list[str]] = {}
     content_dirs = {""}
@@ -552,14 +569,26 @@ def build_index_topology(
         projected_entry_count = len(loose_notes) + len(child_indexes)
         is_existing = index_rel in actual_index_paths
         is_root = not dir_rel
-        should_select = is_root or is_existing or projected_entry_count > max_entries
+        lift_limit_reached = bool(dir_rel) and any(
+            note_lift(note_rel, index_rel) >= max_note_lift for note_rel in loose_notes
+        )
+        entry_limit_exceeded = projected_entry_count > max_entries
+        selection_reasons = []
+        if is_root:
+            selection_reasons.append("root")
+        if is_existing:
+            selection_reasons.append("existing")
+        if lift_limit_reached:
+            selection_reasons.append("lift_limit")
+        if entry_limit_exceeded:
+            selection_reasons.append("entry_limit_exceeded")
+        should_select = bool(selection_reasons)
 
         if not should_select:
             frontier_notes[dir_rel] = loose_notes
             frontier_indexes[dir_rel] = child_indexes
             continue
 
-        reason = "root" if is_root else "existing" if is_existing else "entry_limit_exceeded"
         selected_indexes.add(index_rel)
         children_by_index[index_rel] = child_indexes
         for note_rel in loose_notes:
@@ -572,7 +601,12 @@ def build_index_topology(
             "managed_note_count": len(loose_notes),
             "child_count": len(child_indexes),
             "projected_entry_count": projected_entry_count,
-            "selection_reason": reason,
+            "selection_reasons": selection_reasons,
+            "max_note_lift": max_note_lift,
+            "max_managed_note_lift": max(
+                (note_lift(note_rel, index_rel) for note_rel in loose_notes),
+                default=0,
+            ),
             "children": child_indexes,
         }
         frontier_notes[dir_rel] = []
@@ -581,6 +615,13 @@ def build_index_topology(
     if set(owner_by_note) != note_paths:
         missing = sorted(note_paths - set(owner_by_note))
         raise RuntimeError(f"topology left notes without an owner: {missing[:5]}")
+    lift_violations = sorted(
+        note_rel
+        for note_rel, index_rel in owner_by_note.items()
+        if note_lift(note_rel, index_rel) > max_note_lift
+    )
+    if lift_violations:
+        raise RuntimeError(f"topology exceeded note lift limit: {lift_violations[:5]}")
 
     return IndexTopology(
         selected_indexes=selected_indexes,
@@ -1245,14 +1286,35 @@ def render_notes_block(
 ) -> str:
     existing_order = order_from_entries(parsed_note_entries)
     ordered_notes = sort_records_with_existing_order(notes, existing_order)
+    index_dir = dir_rel_for_index(index_rel)
+    notes_by_group: dict[str, list[FileRecord]] = {}
+    for record in ordered_notes:
+        note_dir = parent_rel(record.rel)
+        group_rel = posixpath.relpath(note_dir or ".", start=index_dir or ".")
+        group_rel = "" if group_rel == "." else normalize_rel_string(group_rel)
+        notes_by_group.setdefault(group_rel, []).append(record)
+
+    group_rels = list(notes_by_group)
+    if "" in group_rels:
+        group_rels.remove("")
+        group_rels.insert(0, "")
+
     lines = []
-    for number, record in enumerate(ordered_notes, start=1):
-        existing = first_entry(parsed_note_entries, record.rel)
-        title = record.title or (existing.title if existing else PurePosixPath(record.rel).stem)
-        summary = record.summary
-        lines.append(
-            f"{number}. [{escape_title(title)}]({format_link(relative_link(index_rel, record.rel))})：{summary}"
-        )
+    for group_rel in group_rels:
+        group_notes = notes_by_group[group_rel]
+        if group_rel or len(group_rels) > 1:
+            if lines:
+                lines.append("")
+            group_title = "本目录" if not group_rel else " / ".join(PurePosixPath(group_rel).parts)
+            lines.append(f"### {group_title}")
+            lines.append("")
+        for number, record in enumerate(group_notes, start=1):
+            existing = first_entry(parsed_note_entries, record.rel)
+            title = record.title or (existing.title if existing else PurePosixPath(record.rel).stem)
+            summary = record.summary
+            lines.append(
+                f"{number}. [{escape_title(title)}]({format_link(relative_link(index_rel, record.rel))})：{summary}"
+            )
     return "\n".join(lines)
 
 
@@ -1587,6 +1649,21 @@ def validate(
         if len(note_entries.get(rel, [])) == 1
         and note_entries[rel][0].index_rel != topology.owner_by_note[rel]
     )
+    lift_limit_violations = sorted(
+        [
+            {
+                "source_note": rel,
+                "owner_index": entry.index_rel,
+                "lift": note_lift(rel, entry.index_rel),
+            }
+        for rel, entries in note_entries.items()
+        if rel in current_paths
+        for entry in entries
+        if is_under_scope(parent_rel(rel), dir_rel_for_index(entry.index_rel))
+        and note_lift(rel, entry.index_rel) > MAX_NOTE_LIFT
+        ],
+        key=lambda item: (item["source_note"], item["owner_index"]),
+    )
     broken_note_links = sorted(
         rel for rel in note_entries if rel not in current_paths and not rel_to_path(root, rel).exists()
     )
@@ -1632,10 +1709,12 @@ def validate(
         "source_notes": len(current_paths),
         "indexes": len(index_paths),
         "planned_indexes": len(topology.selected_indexes),
+        "max_note_lift": MAX_NOTE_LIFT,
         "index_candidates": index_candidates,
         "coverage_missing": coverage_missing,
         "duplicate_coverage": duplicate_coverage,
         "misplaced_coverage": misplaced_coverage,
+        "lift_limit_violations": lift_limit_violations,
         "child_coverage_missing": child_coverage_missing,
         "duplicate_child_coverage": duplicate_child_coverage,
         "misplaced_child_coverage": misplaced_child_coverage,
@@ -1650,11 +1729,13 @@ def print_validation(result: dict[str, Any], *, show_paths: bool = False) -> Non
     print(f"source_notes: {result['source_notes']}")
     print(f"indexes: {result['indexes']}")
     print(f"planned_indexes: {result['planned_indexes']}")
+    print(f"max_note_lift: {result['max_note_lift']}")
     for key in (
         "index_candidates",
         "coverage_missing",
         "duplicate_coverage",
         "misplaced_coverage",
+        "lift_limit_violations",
         "child_coverage_missing",
         "duplicate_child_coverage",
         "misplaced_child_coverage",
@@ -2158,7 +2239,41 @@ def run_self_test() -> None:
         )
         assert "Low/内容索引.md" in topology.selected_indexes
         assert topology.owner_by_note["Low/only.md"] == "Low/内容索引.md"
-        assert topology.meta_by_index["Low/内容索引.md"]["selection_reason"] == "existing"
+        assert topology.meta_by_index["Low/内容索引.md"]["selection_reasons"] == ["existing"]
+
+        lift_limited_notes = {
+            "Area/Topic/Branch/a.md",
+            "Area/Topic/Deep/Leaf/b.md",
+        }
+        topology = build_index_topology(lift_limited_notes, set())
+        forced_index = "Area/Topic/内容索引.md"
+        assert topology.selected_indexes == {INDEX_FILENAME, forced_index}
+        assert set(topology.owner_by_note.values()) == {forced_index}
+        assert topology.children_by_index[INDEX_FILENAME] == [forced_index]
+        assert "lift_limit" in topology.meta_by_index[forced_index]["selection_reasons"]
+        assert topology.meta_by_index[forced_index]["max_managed_note_lift"] == 2
+        assert all(note_lift(note_rel, forced_index) <= MAX_NOTE_LIFT for note_rel in lift_limited_notes)
+
+        grouped_records = [
+            FileRecord(
+                rel=rel,
+                hash=f"hash-{idx}",
+                size=1,
+                mtime_ns=idx,
+                owner_index=forced_index,
+            )
+            for idx, rel in enumerate(
+                [
+                    "Area/Topic/direct.md",
+                    "Area/Topic/Branch/a.md",
+                    "Area/Topic/Deep/Leaf/b.md",
+                ]
+            )
+        ]
+        grouped_text = render_notes_block(forced_index, grouped_records, {})
+        assert "### 本目录" in grouped_text
+        assert "### Branch" in grouped_text
+        assert "### Deep / Leaf" in grouped_text
 
         parent_load_notes = {f"Parent/n{idx}.md" for idx in range(4)} | {"Parent/Child/c.md"}
         topology = build_index_topology(
@@ -2805,6 +2920,7 @@ def main(argv: list[str] | None = None) -> int:
                 json.dumps(
                     {
                         "max_index_entries": MAX_INDEX_ENTRIES,
+                        "max_note_lift": MAX_NOTE_LIFT,
                         "index_candidates": [
                             {
                                 "index": rel,
@@ -2824,6 +2940,7 @@ def main(argv: list[str] | None = None) -> int:
         else:
             print("content-index check-indexes")
             print(f"max_index_entries: {MAX_INDEX_ENTRIES}")
+            print(f"max_note_lift: {MAX_NOTE_LIFT}")
             print(f"index_candidates: {len(candidates)}")
             if args.show_paths:
                 print_path_group("index candidates", candidates)
@@ -2908,6 +3025,7 @@ def main(argv: list[str] | None = None) -> int:
             + len(result["coverage_missing"])
             + len(result["duplicate_coverage"])
             + len(result["misplaced_coverage"])
+            + len(result["lift_limit_violations"])
             + len(result["child_coverage_missing"])
             + len(result["duplicate_child_coverage"])
             + len(result["misplaced_child_coverage"])
