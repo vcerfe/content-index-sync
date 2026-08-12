@@ -836,7 +836,21 @@ def apply_rename_events(
     for old_rel, new_rel in rename_events:
         record = effective_old_files.pop(old_rel, None)
         if record is None:
-            continue
+            entries = effective_entries.get(old_rel, [])
+            if not entries:
+                continue
+            entry = entries[0]
+            record = {
+                "rel": old_rel,
+                "hash": "",
+                "size": 0,
+                "mtime_ns": 0,
+                "owner_index": entry.index_rel,
+                "file_status": "present",
+                "summary_status": summary_status(entry.summary),
+                "summary": entry.summary,
+                "title": entry.title,
+            }
         if new_rel in effective_old_files:
             raise ValueError(f"rename event conflicts with tracked target path: {new_rel}")
         record["rel"] = new_rel
@@ -952,6 +966,7 @@ def build_plan(
         missing_files.discard(old_rel)
         new_files.discard(new_rel)
     moved_files = {**event_renames, **detected_moves}
+    event_previous_paths = {new_rel: old_rel for old_rel, new_rel in event_renames.items()}
     requested_prune_missing = {normalize_rel_string(rel) for rel in (prune_missing_paths or set())}
     pruned_missing = set(missing_files) if prune_missing else missing_files & requested_prune_missing
 
@@ -1017,7 +1032,7 @@ def build_plan(
             summary_status=status,
             summary=summary,
             title=title,
-            previous_path=old_rel or old.get("previous_path"),
+            previous_path=old_rel or event_previous_paths.get(rel),
             first_seen_at=first_seen_at,
             task_changed_at=task_changed_at,
             last_seen=today,
@@ -1044,6 +1059,7 @@ def build_plan(
             summary_status="missing",
             summary=add_marker(MISSING_MARKER, summary),
             title=title,
+            previous_path=event_previous_paths.get(rel),
             first_seen_at=first_seen_at,
             task_changed_at=task_changed_at,
             last_seen=old.get("last_seen"),
@@ -2651,6 +2667,7 @@ def run_self_test() -> None:
         assert event_plan.files["today.md"].summary == TODO_MARKER
         assert event_plan.files["renamed.md"].summary_status == "missing"
         assert "preserved diary summary" in event_plan.files["renamed.md"].summary
+        assert event_plan.files["renamed.md"].previous_path == "today.md"
         write_plan(event_plan)
         event_state = load_state(event_state_path)
         assert event_state["files"]["today.md"]["summary_status"] == "todo"
@@ -2658,6 +2675,34 @@ def run_self_test() -> None:
         event_index_text = event_index_path.read_text(encoding="utf-8")
         assert "[today](today.md)：INDEX_TODO" in event_index_text
         assert "[today](renamed.md)：INDEX_MISSING：preserved diary summary" in event_index_text
+
+        index_only_root = root / "IndexOnlyRenameEvent"
+        index_only_root.mkdir()
+        index_only_source = index_only_root / "today.md"
+        index_only_target = index_only_root / "renamed.md"
+        index_only_source.write_text("original diary\n", encoding="utf-8")
+        index_only_state_path = index_only_root / STATE_REL
+        plan = build_plan(index_only_root, index_only_state_path, migrate=True)
+        write_plan(plan)
+        index_only_index_path = index_only_root / INDEX_FILENAME
+        index_only_index_path.write_text(
+            index_only_index_path.read_text(encoding="utf-8").replace(TODO_MARKER, "index-only summary"),
+            encoding="utf-8",
+        )
+        index_only_state_path.unlink()
+        shutil.move(str(index_only_source), str(index_only_target))
+        index_only_source.write_text("blank daily template\n", encoding="utf-8")
+        index_only_target.unlink()
+        index_only_plan = build_plan(
+            index_only_root,
+            index_only_state_path,
+            migrate=True,
+            rename_events=[("today.md", "renamed.md")],
+        )
+        assert index_only_plan.event_renames == {"today.md": "renamed.md"}
+        assert index_only_plan.files["today.md"].summary_status == "todo"
+        assert index_only_plan.files["renamed.md"].summary_status == "missing"
+        assert "index-only summary" in index_only_plan.files["renamed.md"].summary
 
         normal_rename_root = root / "NormalRenameEvent"
         normal_rename_root.mkdir()
@@ -2684,6 +2729,7 @@ def run_self_test() -> None:
         assert not normal_plan.missing_files
         assert normal_plan.files["new.md"].summary_status == "done"
         assert normal_plan.files["new.md"].summary == "preserved normal summary"
+        assert normal_plan.files["new.md"].previous_path == "old.md"
         write_plan(normal_plan)
         normal_state = load_state(normal_state_path)
         assert "old.md" not in normal_state["files"]
