@@ -961,7 +961,13 @@ def build_plan(
         missing_files = set()
         changed_files = set()
 
-    detected_moves = detect_unique_moves(old_files, current_files, missing_files, new_files)
+    # Obsidian can update an existing index link to the destination before this
+    # engine runs. Such a destination is already in parsed_note_entries, so it
+    # is not a "new" file even though the state still has only its old path.
+    # Consider every untracked current path here; exact one-to-one hashes keep
+    # the automatic move decision limited to an unambiguous pure relocation.
+    move_destinations = current_paths - set(old_files)
+    detected_moves = detect_unique_moves(old_files, current_files, missing_files, move_destinations)
     for old_rel, new_rel in detected_moves.items():
         missing_files.discard(old_rel)
         new_files.discard(new_rel)
@@ -2303,6 +2309,21 @@ def run_self_test() -> None:
             encoding="utf-8",
         )
 
+        ambiguous_current = {
+            "Destination/one.md": FileRecord(
+                "Destination/one.md", "same-hash", 1, 1, INDEX_FILENAME
+            ),
+            "Destination/two.md": FileRecord(
+                "Destination/two.md", "same-hash", 1, 1, INDEX_FILENAME
+            ),
+        }
+        assert not detect_unique_moves(
+            {"Source/original.md": {"hash": "same-hash"}},
+            ambiguous_current,
+            {"Source/original.md"},
+            set(ambiguous_current),
+        )
+
         four_deep_notes = {f"Deep/C/n{idx}.md" for idx in range(4)}
         topology = build_index_topology(four_deep_notes, set())
         assert topology.selected_indexes == {INDEX_FILENAME}
@@ -2409,6 +2430,37 @@ def run_self_test() -> None:
         write_plan(plan)
         text = (a / INDEX_FILENAME).read_text(encoding="utf-8")
         assert "renamed.md" in text and "new.md" not in text
+
+        move_source = root / "MoveSource"
+        move_target = root / "MoveTarget"
+        move_source.mkdir()
+        move_target.mkdir()
+        (move_source / "original.md").write_text("move without edits\n", encoding="utf-8")
+        (move_source / INDEX_FILENAME).write_text(
+            "# MoveSource 内容索引\n\n1. [Original](original.md)：preserved move summary\n",
+            encoding="utf-8",
+        )
+        (move_target / INDEX_FILENAME).write_text("# MoveTarget 内容索引\n", encoding="utf-8")
+        plan = build_plan(root, state_path, migrate=True)
+        write_plan(plan)
+
+        shutil.move(str(move_source / "original.md"), str(move_target / "moved.md"))
+        source_index = move_source / INDEX_FILENAME
+        source_index.write_text(
+            source_index.read_text(encoding="utf-8").replace(
+                "original.md", "../MoveTarget/moved.md"
+            ),
+            encoding="utf-8",
+        )
+        plan = build_plan(root, state_path, migrate=True)
+        assert plan.moved_files == {"MoveSource/original.md": "MoveTarget/moved.md"}
+        assert not plan.missing_files
+        write_plan(plan)
+        source_text = source_index.read_text(encoding="utf-8")
+        target_text = (move_target / INDEX_FILENAME).read_text(encoding="utf-8")
+        assert "original.md" not in source_text
+        assert MISSING_MARKER not in source_text
+        assert "moved.md" in target_text and "preserved move summary" in target_text
 
         (a / "old.md").unlink()
         plan = build_plan(root, state_path, migrate=True)
