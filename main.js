@@ -45,6 +45,7 @@ const DEFAULT_SETTINGS = {
   logPath: ".obsidian/plugins/content-index-sync/runtime/obsidian-plugin.log",
   fileOpenMode: "replace",
   excludeFolders: [],
+  pendingRenameEvents: [],
   lastAutoRunDate: "",
   lastRunAt: "",
   lastStatus: "not_run",
@@ -133,7 +134,8 @@ module.exports = class ContentIndexSyncPlugin extends Plugin {
     this.registerEvent(this.app.vault.on("delete", (file) => {
       this.queueAutomaticIndexCheck(file.path);
     }));
-    this.registerEvent(this.app.vault.on("rename", (file, oldPath) => {
+    this.registerEvent(this.app.vault.on("rename", async (file, oldPath) => {
+      await this.recordRenameEvent(oldPath, file.path);
       this.queueAutomaticIndexCheck(oldPath);
       this.queueAutomaticIndexCheck(file.path);
     }));
@@ -239,6 +241,40 @@ module.exports = class ContentIndexSyncPlugin extends Plugin {
       showSuccessModal: false,
       showFailureModal: true
     });
+  }
+
+  async recordRenameEvent(oldPath, newPath) {
+    const oldRel = normalizeVaultPath(oldPath);
+    const newRel = normalizeVaultPath(newPath);
+    if (
+      !isIndexRelevantMarkdownPath(oldRel)
+      || !isIndexRelevantMarkdownPath(newRel)
+      || isPathExcluded(oldRel, this.settings.excludeFolders)
+      || isPathExcluded(newRel, this.settings.excludeFolders)
+    ) {
+      return;
+    }
+    this.settings.pendingRenameEvents = appendPendingRenameEvent(
+      this.settings.pendingRenameEvents,
+      oldRel,
+      newRel
+    );
+    await this.saveSettings();
+  }
+
+  pendingRenameEvents() {
+    return normalizePendingRenameEvents(this.settings.pendingRenameEvents);
+  }
+
+  pendingRenameEventArgs(events) {
+    return events.flatMap((event) => ["--rename-event", JSON.stringify(event)]);
+  }
+
+  clearCompletedRenameEvents(events) {
+    const completed = new Set(events.map((event) => JSON.stringify(event)));
+    this.settings.pendingRenameEvents = this.pendingRenameEvents().filter(
+      (event) => !completed.has(JSON.stringify(event))
+    );
   }
 
   async runManualSync() {
@@ -433,7 +469,14 @@ module.exports = class ContentIndexSyncPlugin extends Plugin {
       return false;
     }
 
-    const args = [this.settings.scriptPath, ...this.excludedFolderArgs(), ...splitCommandLine(argString)];
+    const commandArgs = splitCommandLine(argString);
+    const renameEvents = isFullSyncCommand(commandArgs) ? this.pendingRenameEvents() : [];
+    const args = [
+      this.settings.scriptPath,
+      ...this.excludedFolderArgs(),
+      ...this.pendingRenameEventArgs(renameEvents),
+      ...commandArgs
+    ];
     const commandText = `${this.settings.pythonCommand} ${args.join(" ")}`;
     const scriptPath = vaultRelToFsPath(vaultPath, this.settings.scriptPath);
     if (!fs.existsSync(scriptPath)) {
@@ -473,6 +516,9 @@ module.exports = class ContentIndexSyncPlugin extends Plugin {
         const counts = parseCounts(result.stdout);
         const detail = formatCounts(counts);
         this.settings.lastStatus = "ok";
+        if (renameEvents.length) {
+          this.clearCompletedRenameEvents(renameEvents);
+        }
         await this.saveSettings();
         if (options.showSuccessNotice !== false) {
           new Notice(detail ? `${options.label}完成：${detail}` : `${options.label}完成。`, 7000);
@@ -1454,6 +1500,44 @@ function isIndexRelevantMarkdownPath(filePath) {
   return !parts.some((part) => AUTO_CHECK_IGNORED_PARTS.has(part));
 }
 
+function normalizePendingRenameEvents(values) {
+  const rawEvents = Array.isArray(values) ? values : [];
+  const events = [];
+  for (const value of rawEvents) {
+    if (!value || typeof value !== "object") {
+      continue;
+    }
+    const oldPath = normalizeVaultPath(value.old_path);
+    const newPath = normalizeVaultPath(value.new_path);
+    if (!oldPath || !newPath || oldPath === newPath) {
+      continue;
+    }
+    const existing = events.find((event) => event.old_path === oldPath);
+    if (existing) {
+      existing.new_path = newPath;
+      continue;
+    }
+    const chained = events.find((event) => event.new_path === oldPath);
+    if (chained) {
+      chained.new_path = newPath;
+      continue;
+    }
+    events.push({ old_path: oldPath, new_path: newPath });
+  }
+  return events;
+}
+
+function appendPendingRenameEvent(values, oldPath, newPath) {
+  return normalizePendingRenameEvents([
+    ...normalizePendingRenameEvents(values),
+    { old_path: oldPath, new_path: newPath }
+  ]);
+}
+
+function isFullSyncCommand(args) {
+  return args.includes("sync") && !args.includes("--scope");
+}
+
 function normalizeFileOpenMode(value) {
   return ["replace", "tab", "split"].includes(value) ? value : DEFAULT_SETTINGS.fileOpenMode;
 }
@@ -1523,6 +1607,14 @@ function migrateLegacySettings(settings) {
     || normalizedExcludedFolders.some((folder, index) => folder !== settings.excludeFolders[index])
   ) {
     settings.excludeFolders = normalizedExcludedFolders;
+    changed = true;
+  }
+  const normalizedRenameEvents = normalizePendingRenameEvents(settings.pendingRenameEvents);
+  if (
+    !Array.isArray(settings.pendingRenameEvents)
+    || JSON.stringify(normalizedRenameEvents) !== JSON.stringify(settings.pendingRenameEvents)
+  ) {
+    settings.pendingRenameEvents = normalizedRenameEvents;
     changed = true;
   }
 

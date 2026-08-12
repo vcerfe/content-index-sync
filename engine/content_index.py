@@ -230,6 +230,7 @@ class Plan:
     index_text_updates: dict[str, str]
     index_creates: set[str]
     warnings: list[str]
+    event_renames: dict[str, str] = dataclasses.field(default_factory=dict)
     index_candidates: set[str] = dataclasses.field(default_factory=set)
     excluded_dirs: tuple[str, ...] = ()
     index_deletes: set[str] = dataclasses.field(default_factory=set)
@@ -796,6 +797,62 @@ def detect_unique_moves(
     return moves
 
 
+def normalize_rename_events(root: Path, raw_events: Iterable[str]) -> list[tuple[str, str]]:
+    events: list[tuple[str, str]] = []
+    for raw in raw_events:
+        try:
+            event = json.loads(raw)
+        except json.JSONDecodeError as exc:
+            raise ValueError(f"invalid rename event JSON: {exc.msg}") from exc
+        if not isinstance(event, dict):
+            raise ValueError("rename event must be a JSON object")
+        old_value = event.get("old_path")
+        new_value = event.get("new_path")
+        if not isinstance(old_value, str) or not isinstance(new_value, str):
+            raise ValueError("rename event requires string old_path and new_path")
+        old_rel = normalize_rel_string(old_value)
+        new_rel = normalize_rel_string(new_value)
+        if not old_rel or not new_rel or old_rel == new_rel:
+            raise ValueError("rename event paths must be distinct non-empty vault-relative paths")
+        if not old_rel.lower().endswith(".md") or not new_rel.lower().endswith(".md"):
+            raise ValueError("rename event paths must reference Markdown files")
+        if PurePosixPath(old_rel).name == INDEX_FILENAME or PurePosixPath(new_rel).name == INDEX_FILENAME:
+            raise ValueError("rename event cannot reference an index file")
+        rel_to_path(root, old_rel)
+        rel_to_path(root, new_rel)
+        events.append((old_rel, new_rel))
+    return events
+
+
+def apply_rename_events(
+    old_files: dict[str, Any],
+    parsed_note_entries: dict[str, list[IndexEntry]],
+    rename_events: Iterable[tuple[str, str]],
+) -> tuple[dict[str, Any], dict[str, list[IndexEntry]], dict[str, str]]:
+    effective_old_files = {rel: dict(record) for rel, record in old_files.items()}
+    effective_entries = {rel: list(entries) for rel, entries in parsed_note_entries.items()}
+    applied: dict[str, str] = {}
+
+    for old_rel, new_rel in rename_events:
+        record = effective_old_files.pop(old_rel, None)
+        if record is None:
+            continue
+        if new_rel in effective_old_files:
+            raise ValueError(f"rename event conflicts with tracked target path: {new_rel}")
+        record["rel"] = new_rel
+        record["previous_path"] = old_rel
+        effective_old_files[new_rel] = record
+
+        entries = effective_entries.pop(old_rel, [])
+        if entries:
+            effective_entries.setdefault(new_rel, []).extend(
+                dataclasses.replace(entry, target_rel=new_rel) for entry in entries
+            )
+        applied[old_rel] = new_rel
+
+    return effective_old_files, effective_entries, applied
+
+
 def build_plan(
     root: Path,
     state_path: Path,
@@ -807,9 +864,10 @@ def build_plan(
     prune_missing: bool = False,
     prune_missing_paths: set[str] | None = None,
     excluded_dirs: tuple[str, ...] = (),
+    rename_events: Iterable[tuple[str, str]] = (),
 ) -> Plan:
     old_state = load_state(state_path)
-    old_files: dict[str, Any] = old_state.get("files", {})
+    persisted_old_files: dict[str, Any] = old_state.get("files", {})
     all_index_paths = collect_index_paths(root, "", include_gitignored)
     index_deletes = {
         index_rel
@@ -834,6 +892,12 @@ def build_plan(
         for rel, record in all_current_files.items()
         if not is_excluded(rel, excluded_dirs)
     }
+    parsed_note_entries, parsed_child_entries = parse_all_index_entries(root, actual_index_paths)
+    old_files, parsed_note_entries, event_renames = apply_rename_events(
+        persisted_old_files,
+        parsed_note_entries,
+        rename_events,
+    )
     scoped_old = {
         rel
         for rel in old_files
@@ -847,7 +911,6 @@ def build_plan(
             set(excluded_current_files),
         )
     )
-    parsed_note_entries, parsed_child_entries = parse_all_index_entries(root, actual_index_paths)
     all_parsed_note_entries, all_parsed_child_entries = parse_all_index_entries(root, all_index_paths)
     excluded_note_entries = {
         (entry.index_rel, entry.target_rel)
@@ -865,7 +928,7 @@ def build_plan(
     }
     excluded_state_files = {
         rel
-        for rel in old_files
+        for rel in persisted_old_files
         if is_excluded(rel, excluded_dirs) or rel in excluded_moved_old_paths
     }
     current_paths = set(current_files)
@@ -884,10 +947,11 @@ def build_plan(
         missing_files = set()
         changed_files = set()
 
-    moved_files = detect_unique_moves(old_files, current_files, missing_files, new_files)
-    for old_rel, new_rel in moved_files.items():
+    detected_moves = detect_unique_moves(old_files, current_files, missing_files, new_files)
+    for old_rel, new_rel in detected_moves.items():
         missing_files.discard(old_rel)
         new_files.discard(new_rel)
+    moved_files = {**event_renames, **detected_moves}
     requested_prune_missing = {normalize_rel_string(rel) for rel in (prune_missing_paths or set())}
     pruned_missing = set(missing_files) if prune_missing else missing_files & requested_prune_missing
 
@@ -895,7 +959,7 @@ def build_plan(
     run_at = now_iso()
     today = today_iso()
     for rel, current in current_files.items():
-        old_rel = next((old for old, new in moved_files.items() if new == rel), None)
+        old_rel = next((old for old, new in detected_moves.items() if new == rel), None)
         old = old_files.get(old_rel or rel, {})
         old_status = old.get("summary_status")
         existing = first_entry(parsed_note_entries, rel)
@@ -953,7 +1017,7 @@ def build_plan(
             summary_status=status,
             summary=summary,
             title=title,
-            previous_path=old_rel,
+            previous_path=old_rel or old.get("previous_path"),
             first_seen_at=first_seen_at,
             task_changed_at=task_changed_at,
             last_seen=today,
@@ -1046,6 +1110,7 @@ def build_plan(
         index_text_updates=index_text_updates,
         index_creates=index_creates,
         warnings=warnings,
+        event_renames=event_renames,
         index_candidates=index_candidates,
         excluded_dirs=excluded_dirs,
         index_deletes=index_deletes,
@@ -1541,6 +1606,7 @@ def summarize_plan(plan: Plan) -> dict[str, int]:
         "changed": len(plan.changed_files),
         "missing": len(plan.missing_files),
         "moved": len(plan.moved_files),
+        "event_renames": len(plan.event_renames),
         "pruned_missing": len(plan.pruned_missing),
         "index_updates": len(plan.index_text_updates),
         "index_creates": len(plan.index_creates),
@@ -2556,6 +2622,74 @@ def run_self_test() -> None:
         )
         assert child_order_block.splitlines()[0].startswith("- [RootLate]")
 
+        event_root = root / "RenameEvent"
+        event_root.mkdir()
+        event_source = event_root / "today.md"
+        event_target = event_root / "renamed.md"
+        event_source.write_text("original diary\n", encoding="utf-8")
+        event_state_path = event_root / STATE_REL
+        plan = build_plan(event_root, event_state_path, migrate=True)
+        write_plan(plan)
+        event_index_path = event_root / INDEX_FILENAME
+        event_index_path.write_text(
+            event_index_path.read_text(encoding="utf-8").replace(TODO_MARKER, "preserved diary summary"),
+            encoding="utf-8",
+        )
+        shutil.move(str(event_source), str(event_target))
+        event_source.write_text("blank daily template\n", encoding="utf-8")
+        event_target.unlink()
+        event_plan = build_plan(
+            event_root,
+            event_state_path,
+            migrate=True,
+            rename_events=[("today.md", "renamed.md")],
+        )
+        assert event_plan.event_renames == {"today.md": "renamed.md"}
+        assert event_plan.new_files == {"today.md"}
+        assert event_plan.missing_files == {"renamed.md"}
+        assert event_plan.files["today.md"].summary_status == "todo"
+        assert event_plan.files["today.md"].summary == TODO_MARKER
+        assert event_plan.files["renamed.md"].summary_status == "missing"
+        assert "preserved diary summary" in event_plan.files["renamed.md"].summary
+        write_plan(event_plan)
+        event_state = load_state(event_state_path)
+        assert event_state["files"]["today.md"]["summary_status"] == "todo"
+        assert event_state["files"]["renamed.md"]["summary_status"] == "missing"
+        event_index_text = event_index_path.read_text(encoding="utf-8")
+        assert "[today](today.md)：INDEX_TODO" in event_index_text
+        assert "[today](renamed.md)：INDEX_MISSING：preserved diary summary" in event_index_text
+
+        normal_rename_root = root / "NormalRenameEvent"
+        normal_rename_root.mkdir()
+        normal_source = normal_rename_root / "old.md"
+        normal_target = normal_rename_root / "new.md"
+        normal_source.write_text("original note\n", encoding="utf-8")
+        normal_state_path = normal_rename_root / STATE_REL
+        plan = build_plan(normal_rename_root, normal_state_path, migrate=True)
+        write_plan(plan)
+        normal_index_path = normal_rename_root / INDEX_FILENAME
+        normal_index_path.write_text(
+            normal_index_path.read_text(encoding="utf-8").replace(TODO_MARKER, "preserved normal summary"),
+            encoding="utf-8",
+        )
+        shutil.move(str(normal_source), str(normal_target))
+        normal_plan = build_plan(
+            normal_rename_root,
+            normal_state_path,
+            migrate=True,
+            rename_events=[("old.md", "new.md")],
+        )
+        assert normal_plan.event_renames == {"old.md": "new.md"}
+        assert not normal_plan.new_files
+        assert not normal_plan.missing_files
+        assert normal_plan.files["new.md"].summary_status == "done"
+        assert normal_plan.files["new.md"].summary == "preserved normal summary"
+        write_plan(normal_plan)
+        normal_state = load_state(normal_state_path)
+        assert "old.md" not in normal_state["files"]
+        assert normal_state["files"]["new.md"]["summary"] == "preserved normal summary"
+        assert "[old](new.md)：preserved normal summary" in normal_index_path.read_text(encoding="utf-8")
+
         task_order = root / "TaskOrder"
         task_order.mkdir()
         (task_order / "old.md").write_text("old task\n", encoding="utf-8")
@@ -2817,6 +2951,12 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
         action="store_true",
         help="Include gitignored notes. Use only for local/private maintenance.",
     )
+    parser.add_argument(
+        "--rename-event",
+        action="append",
+        default=[],
+        help="Recorded Markdown rename as JSON with old_path and new_path. May be repeated.",
+    )
     sub = parser.add_subparsers(dest="command", required=True)
 
     for name in ("scan", "sync"):
@@ -2892,6 +3032,7 @@ def main(argv: list[str] | None = None) -> int:
     scope_rel = normalize_rel_string(args.scope)
     try:
         excluded_dirs = normalize_excluded_dirs(root, args.exclude)
+        rename_events = normalize_rename_events(root, args.rename_event)
     except ValueError as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2
@@ -2981,11 +3122,17 @@ def main(argv: list[str] | None = None) -> int:
             create_indexes=not args.no_create_indexes,
             prune_missing=args.prune_missing,
             excluded_dirs=excluded_dirs,
+            rename_events=rename_events,
         )
         print_plan_summary(plan, show_paths=args.show_paths)
         if args.command == "sync":
             if args.write:
-                if args.only_if_index_candidate and not plan.index_candidates and not exclusion_preview(plan)["cleanup_required"]:
+                if (
+                    args.only_if_index_candidate
+                    and not plan.index_candidates
+                    and not plan.event_renames
+                    and not exclusion_preview(plan)["cleanup_required"]
+                ):
                     print("written: no")
                     print("skipped: no_index_candidate")
                     return 0
