@@ -109,3 +109,27 @@ test("a malformed legacy directory marker cannot crash parsing", () => {
   assert.equal(parsed.format, "v2_marked");
   assert.equal(parsed.childEntries[0]?.directoryPath, "A/%E4%ZZ");
 });
+
+test("an empty final notes section is idempotent", () => {
+  const topology = buildIndexTopology(new Set(), DEFAULT_SETTINGS);
+  const node = topology.nodes.get("内容索引.md");
+  assert(node);
+  const first = renderIndex({
+    node,
+    records: new Map(),
+    allNodes: topology.nodes,
+    settings: DEFAULT_SETTINGS,
+    existing: null,
+    existingChildEntries: childEntryMap([])
+  });
+  const parsed = parseIndex("内容索引.md", first);
+  const second = renderIndex({
+    node,
+    records: new Map(),
+    allNodes: topology.nodes,
+    settings: DEFAULT_SETTINGS,
+    existing: parsed,
+    existingChildEntries: childEntryMap([parsed])
+  });
+  assert.equal(second, first);
+});

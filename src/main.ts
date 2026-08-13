@@ -81,8 +81,13 @@ export default class ContentIndexSyncPlugin extends Plugin implements ContentInd
     try {
       this.updateStatus(kind === "incremental" ? "快速同步中" : kind === "migration" ? "迁移中" : "完整维护中");
       const plan = await this.coordinator.run(mode, new Set(), new Map(), confirmedDeletedPaths);
+      const supersededTransactions = await this.runtime.supersedeFailedTransactions(plan.generatedAt);
       this.updateStatus("成功");
       new Notice(`内容索引已完成：更新 ${plan.writes.length}，清理 ${plan.deletions.length}，待处理 ${plan.tasks.length}。`, 7000);
+      if (supersededTransactions > 0) {
+        new Notice(`当前索引已通过完整验证，并归档 ${supersededTransactions} 笔无法安全回滚的历史事务。`, 9000);
+        await this.runtime.appendLog({ event: "failed_transactions_superseded", count: supersededTransactions, validationTime: plan.generatedAt });
+      }
       await this.refreshMaintenanceView();
       return plan;
     } catch (error) {

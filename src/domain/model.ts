@@ -210,8 +210,9 @@ export interface TransactionOperation {
 
 export interface TransactionRecord {
   id: string;
-  status: "prepared" | "writing" | "written" | "committed" | "rolling_back" | "rolled_back" | "failed";
+  status: "prepared" | "writing" | "written" | "committed" | "rolling_back" | "rolled_back" | "failed" | "superseded";
   createdAt: string;
   operations: TransactionOperation[];
   error?: string;
+  resolution?: string;
 }

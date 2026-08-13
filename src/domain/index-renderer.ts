@@ -194,7 +194,7 @@ function canonicalIndex(context: RenderContext): string {
 
 function sectionReplacement(body: string, isLast: boolean): string {
   const trimmed = body.trimEnd();
-  if (!trimmed) return "\n";
+  if (!trimmed) return isLast ? "" : "\n";
   return `\n${trimmed}${isLast ? "\n" : "\n\n"}`;
 }
 

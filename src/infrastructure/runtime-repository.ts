@@ -117,8 +117,24 @@ export class RuntimeRepository {
     const transactions: TransactionRecord[] = [];
     for (const name of names.filter((value) => value.endsWith(".json"))) {
       const value = await this.readJson<TransactionRecord>(`transactions/${name}`);
-      if (value && !["committed", "rolled_back"].includes(value.status)) transactions.push(value);
+      if (value && ["prepared", "writing", "written", "rolling_back"].includes(value.status)) transactions.push(value);
     }
     return transactions.sort((left, right) => left.createdAt.localeCompare(right.createdAt));
+  }
+
+  async supersedeFailedTransactions(validationTime: string): Promise<number> {
+    await this.ensureDirectories();
+    const directory = path.join(this.runtimePath, "transactions");
+    const names = await fs.readdir(directory);
+    let count = 0;
+    for (const name of names.filter((value) => value.endsWith(".json"))) {
+      const value = await this.readJson<TransactionRecord>(`transactions/${name}`);
+      if (!value || value.status !== "failed") continue;
+      value.status = "superseded";
+      value.resolution = `A later complete index validation succeeded at ${validationTime}; the conflicting rollback was not retried.`;
+      await this.saveTransaction(value);
+      count += 1;
+    }
+    return count;
   }
 }

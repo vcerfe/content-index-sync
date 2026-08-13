@@ -356,7 +356,14 @@ async function validateCurrentV2(vault: string): Promise<Record<string, unknown>
   const plan = buildSyncPlan({ mode: "full", now: state.generatedAt, scannedNotes: snapshot.notes, existingIndexes: snapshot.indexes, previousState: state, settings, externalIndexReferences: externalIndexReferences(snapshot) });
   const documents = new Map([...snapshot.indexes].filter(([indexPath]) => plan.topology.nodes.has(indexPath)));
   const result = validateIndexDocuments({ sourceNotePaths: new Set(snapshot.notes.map((note) => note.path)), records: new Map(Object.entries(plan.nextState.notes)), topology: plan.topology, indexDocuments: documents, settings });
-  return { ...result, validationFailures: validationFailureCount(result), pendingWrites: plan.writes.length, pendingDeletions: plan.deletions.length };
+  return {
+    ...result,
+    validationFailures: validationFailureCount(result),
+    pendingWrites: plan.writes.length,
+    pendingWritePaths: plan.writes.map((write) => write.path),
+    pendingDeletions: plan.deletions.length,
+    pendingDeletionPaths: plan.deletions
+  };
 }
 
 async function main(): Promise<void> {
