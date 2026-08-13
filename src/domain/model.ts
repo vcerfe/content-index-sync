@@ -116,7 +116,7 @@ export interface IndexTopology {
 
 export interface RuntimeState {
   schemaVersion: 2;
-  topologyVersion: 2;
+  topologyVersion: 1 | 2;
   generatedAt: string;
   notes: Record<string, NoteRecord>;
 }

@@ -1,0 +1,223 @@
+import { Menu, Notice, Plugin, TFolder, type TAbstractFile } from "obsidian";
+import { EventScheduler } from "./application/event-scheduler";
+import { deepMaintenanceDue, loadContentIndexSettings } from "./application/settings";
+import { SyncCoordinator } from "./application/sync-coordinator";
+import { TransactionService } from "./application/transaction-service";
+import { INDEX_FILENAME } from "./domain/constants";
+import type { ContentIndexSettings, SyncMode, SyncPlan } from "./domain/model";
+import { RuntimeRepository } from "./infrastructure/runtime-repository";
+import { VaultScanner } from "./infrastructure/vault-scanner";
+import type { ContentIndexPluginApi } from "./ui/api";
+import { MAINTENANCE_VIEW_TYPE, MaintenanceView } from "./ui/maintenance-view";
+import { PlanModal } from "./ui/plan-modal";
+import { ContentIndexSettingTab } from "./ui/settings-tab";
+
+export default class ContentIndexSyncPlugin extends Plugin implements ContentIndexPluginApi {
+  override settings: ContentIndexSettings = loadContentIndexSettings(null);
+  runtime!: RuntimeRepository;
+  private coordinator!: SyncCoordinator;
+  private transactions!: TransactionService;
+  private scheduler!: EventScheduler;
+  private statusBar!: HTMLElement;
+  private deepMaintenanceTimer: number | null = null;
+
+  override async onload(): Promise<void> {
+    this.settings = loadContentIndexSettings(await this.loadData());
+    await this.saveData(this.settings);
+    this.runtime = new RuntimeRepository(this.app, this.manifest);
+    await this.runtime.ensureDirectories();
+    const scanner = new VaultScanner(this.app);
+    this.transactions = new TransactionService(this.app, this.runtime);
+    this.coordinator = new SyncCoordinator(
+      this.app,
+      scanner,
+      this.runtime,
+      this.transactions,
+      () => this.settings,
+      async (settings) => {
+        this.settings = settings;
+        await this.saveSettings();
+      }
+    );
+    this.scheduler = new EventScheduler(this.app, this.coordinator, () => this.settings, (error) => this.reportError(error));
+    this.statusBar = this.addStatusBarItem();
+    this.updateStatus("就绪");
+
+    this.registerView(MAINTENANCE_VIEW_TYPE, (leaf) => new MaintenanceView(leaf, this));
+    this.addRibbonIcon("refresh-cw", "同步内容索引", () => void this.runSync("incremental"));
+    this.addRibbonIcon("book-open", "打开当前笔记的索引", () => void this.openCurrentFileIndex());
+    this.addRibbonIcon("layout-dashboard", "打开索引维护中心", () => void this.openMaintenanceView());
+    this.registerCommands();
+    this.addSettingTab(new ContentIndexSettingTab(this.app, this));
+
+    this.registerEvent(this.app.vault.on("create", (file) => this.scheduler.queueCreateOrDelete(file)));
+    this.registerEvent(this.app.vault.on("modify", (file) => this.scheduler.queueModify(file)));
+    this.registerEvent(this.app.vault.on("delete", (file) => this.scheduler.queueCreateOrDelete(file)));
+    this.registerEvent(this.app.vault.on("rename", (file, oldPath) => this.scheduler.queueRename(file, oldPath)));
+    this.registerEvent(this.app.workspace.on("file-menu", (menu, file) => this.addFolderMenu(menu, file)));
+
+    this.app.workspace.onLayoutReady(() => {
+      void this.initializeAfterLayout();
+    });
+  }
+
+  override onunload(): void {
+    this.scheduler.dispose();
+    if (this.deepMaintenanceTimer !== null) window.clearInterval(this.deepMaintenanceTimer);
+    this.app.workspace.detachLeavesOfType(MAINTENANCE_VIEW_TYPE);
+  }
+
+  async saveSettings(): Promise<void> {
+    await this.saveData(this.settings);
+  }
+
+  async runSync(kind: "incremental" | "full" | "migration", confirmedDeletedPaths: ReadonlySet<string> = new Set()): Promise<SyncPlan | null> {
+    if (!this.settings.migrationCompleted && kind !== "migration") {
+      new Notice("请先预览并执行2.0索引迁移。", 7000);
+      await this.previewMigration();
+      return null;
+    }
+    const mode: SyncMode = kind === "full" ? "full" : kind;
+    try {
+      this.updateStatus(kind === "incremental" ? "快速同步中" : kind === "migration" ? "迁移中" : "完整维护中");
+      const plan = await this.coordinator.run(mode, new Set(), new Map(), confirmedDeletedPaths);
+      this.updateStatus("成功");
+      new Notice(`内容索引已完成：更新 ${plan.writes.length}，清理 ${plan.deletions.length}，待处理 ${plan.tasks.length}。`, 7000);
+      await this.refreshMaintenanceView();
+      return plan;
+    } catch (error) {
+      this.updateStatus("失败");
+      this.reportError(error);
+      return null;
+    }
+  }
+
+  async previewFullMaintenance(): Promise<SyncPlan | null> {
+    if (!this.settings.migrationCompleted) return this.previewMigration();
+    try {
+      const plan = await this.coordinator.preview("full");
+      new PlanModal(this.app, "完整维护预览", plan, "应用完整维护", async () => {
+        await this.runSync("full");
+      }).open();
+      return plan;
+    } catch (error) {
+      this.reportError(error);
+      return null;
+    }
+  }
+
+  async openVaultFile(path: string): Promise<void> {
+    const file = this.app.vault.getFileByPath(path);
+    if (!file) {
+      new Notice(`找不到文件：${path}`, 7000);
+      return;
+    }
+    const leaf = this.settings.fileOpenMode === "tab"
+      ? this.app.workspace.getLeaf("tab")
+      : this.settings.fileOpenMode === "split"
+        ? this.app.workspace.getLeaf("split")
+        : this.app.workspace.getLeaf(false);
+    await leaf.openFile(file);
+  }
+
+  async openCurrentFileIndex(): Promise<void> {
+    const active = this.app.workspace.getActiveFile();
+    if (!active || active.extension !== "md") {
+      new Notice("请先打开一篇Markdown笔记。", 5000);
+      return;
+    }
+    if (active.name === INDEX_FILENAME) return this.openVaultFile(active.path);
+    const state = await this.runtime.loadState();
+    const owner = state?.notes[active.path]?.ownerIndex;
+    if (!owner) {
+      new Notice("当前笔记尚未建立2.0索引归属。", 6000);
+      return;
+    }
+    await this.openVaultFile(owner);
+  }
+
+  async refreshMaintenanceView(): Promise<void> {
+    for (const leaf of this.app.workspace.getLeavesOfType(MAINTENANCE_VIEW_TYPE)) {
+      if (leaf.view instanceof MaintenanceView) await leaf.view.render();
+    }
+  }
+
+  private async initializeAfterLayout(): Promise<void> {
+    try {
+      const recovered = await this.transactions.recoverIncompleteTransactions();
+      if (recovered > 0) new Notice(`已恢复 ${recovered} 个未完成的内容索引事务。`, 8000);
+    } catch (error) {
+      this.updateStatus("恢复失败");
+      this.reportError(error);
+      return;
+    }
+    if (!this.settings.migrationCompleted) {
+      this.updateStatus("等待迁移");
+      new Notice("Content Index Sync 2.0 已加载，请预览并执行索引迁移。", 9000);
+      return;
+    }
+    if (deepMaintenanceDue(this.settings)) await this.previewFullMaintenance();
+    else if (this.settings.automaticIncrementalSync) await this.runSync("incremental");
+    this.deepMaintenanceTimer = window.setInterval(() => {
+      if (deepMaintenanceDue(this.settings)) void this.previewFullMaintenance();
+    }, 12 * 60 * 60 * 1000);
+    this.registerInterval(this.deepMaintenanceTimer);
+  }
+
+  private async previewMigration(): Promise<SyncPlan | null> {
+    try {
+      const plan = await this.coordinator.preview("migration");
+      new PlanModal(this.app, "2.0索引迁移预览", plan, "执行2.0迁移", async () => {
+        await this.runSync("migration");
+      }).open();
+      return plan;
+    } catch (error) {
+      this.reportError(error);
+      return null;
+    }
+  }
+
+  private registerCommands(): void {
+    this.addCommand({ id: "quick-sync", name: "快速同步", callback: () => void this.runSync("incremental") });
+    this.addCommand({ id: "preview-full-maintenance", name: "预览完整维护", callback: () => void this.previewFullMaintenance() });
+    this.addCommand({ id: "run-full-maintenance", name: "立即完整维护", callback: () => void this.runSync("full") });
+    this.addCommand({ id: "open-maintenance-center", name: "打开维护中心", callback: () => void this.openMaintenanceView() });
+    this.addCommand({ id: "open-current-note-index", name: "打开当前笔记的索引", callback: () => void this.openCurrentFileIndex() });
+  }
+
+  private async openMaintenanceView(): Promise<void> {
+    let leaf = this.app.workspace.getLeavesOfType(MAINTENANCE_VIEW_TYPE)[0] ?? null;
+    if (!leaf) {
+      leaf = this.app.workspace.getRightLeaf(false);
+      if (!leaf) throw new Error("无法创建内容索引维护中心视图。");
+      await leaf.setViewState({ type: MAINTENANCE_VIEW_TYPE, active: true });
+    }
+    await this.app.workspace.revealLeaf(leaf);
+    await this.refreshMaintenanceView();
+  }
+
+  private addFolderMenu(menu: Menu, file: TAbstractFile): void {
+    if (!(file instanceof TFolder) || !file.path) return;
+    const fixed = this.settings.alwaysIndexFolders.includes(file.path);
+    menu.addItem((item) => item
+      .setTitle(fixed ? "恢复自动判断内容索引" : "始终保留此目录索引")
+      .setIcon(fixed ? "pin-off" : "pin")
+      .onClick(async () => {
+        this.settings.alwaysIndexFolders = fixed
+          ? this.settings.alwaysIndexFolders.filter((path) => path !== file.path)
+          : [...this.settings.alwaysIndexFolders, file.path].sort();
+        await this.saveSettings();
+        await this.previewFullMaintenance();
+      }));
+  }
+
+  private updateStatus(value: string): void {
+    this.statusBar.setText(`内容索引：${value}`);
+  }
+
+  private reportError(error: unknown): void {
+    const message = error instanceof Error ? error.message : String(error);
+    new Notice(`内容索引失败：${message}`, 12_000);
+    void this.runtime.appendLog({ event: "ui_error", error: error instanceof Error ? error.stack ?? error.message : String(error) });
+  }
+}

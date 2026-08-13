@@ -20,8 +20,10 @@ export function parseFrontmatter(text: string): FrontmatterResult {
   const values = new Map<string, string>();
   for (const line of normalized.slice(4, end).split("\n")) {
     const match = line.match(/^(?<key>[A-Za-z_][A-Za-z0-9_-]*):\s*(?<value>.*)$/u);
-    if (!match?.groups || !match.groups.value.trim()) continue;
-    values.set(match.groups.key.toLowerCase(), stripYamlScalar(match.groups.value));
+    if (!match?.groups) continue;
+    const { key = "", value = "" } = match.groups;
+    if (!key || !value.trim()) continue;
+    values.set(key.toLowerCase(), stripYamlScalar(value));
   }
   return { values, body: normalized.slice(end + 4).replace(/^\n/, "") };
 }
@@ -69,8 +71,17 @@ export function parseMetadata(path: string, text: string): ParsedMetadata {
 }
 
 export function semanticText(text: string): string {
-  return text
-    .replaceAll("\r\n", "\n")
+  const normalized = text.replaceAll("\r\n", "\n");
+  let content = normalized;
+  if (normalized.startsWith("---\n")) {
+    const end = normalized.indexOf("\n---", 4);
+    if (end !== -1) {
+      const ignoredFields = /^(?:title|aliases|tags|content_role|source_type|importance|date|created|updated):/iu;
+      const frontmatter = normalized.slice(4, end).split("\n").filter((line) => !ignoredFields.test(line.trim())).join("\n");
+      content = `---\n${frontmatter}\n---${normalized.slice(end + 4)}`;
+    }
+  }
+  return content
     .split("\n")
     .map((line) => line.trimEnd())
     .join("\n")

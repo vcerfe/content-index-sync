@@ -6,8 +6,8 @@ import {
   parentPath
 } from "./path-utils";
 
-const NOTE_ENTRY = /^(?<number>\d+)\.\s+\[(?<title>.*?)]\((?<link><[^>]*>|(?:\\\)|[^)])*)\)\s*[：:]\s*(?<summary>.*)$/u;
-const CHILD_ENTRY = /^[-*+]\s+\[(?<title>.*?)]\((?<link><[^>]*>|(?:\\\)|[^)])*)\)(?<meta>\s*[（(][^：:\n]*[）)])?\s*[：:]\s*(?<summary>.*?)(?:\s*<!--\s*CONTENT-INDEX:DIR\s+(?<directory>.*?)\s*-->)?$/u;
+const NOTE_ENTRY = /^(?<number>\d+)\.\s+\[(?<title>.*?)\]\((?<link><[^>]*>|(?:\\\)|[^)])*)\)\s*[：:]\s*(?<summary>.*)$/u;
+const CHILD_ENTRY = /^[-*+]\s+\[(?<title>.*?)\]\((?<link><[^>]*>|(?:\\\)|[^)])*)\)(?<meta>\s*[（(][^：:\n]*[）)])?\s*[：:]\s*(?<summary>.*?)(?:\s*<!--\s*CONTENT-INDEX:DIR\s+(?<directory>.*?)\s*-->)?$/u;
 
 function beginMarker(name: string): string {
   return `<!-- ${BLOCK_PREFIX}:BEGIN ${name} -->`;
@@ -42,7 +42,7 @@ function unwrapLink(link: string): string {
 }
 
 export function resolveIndexLink(indexPath: string, link: string): string | null {
-  const value = unwrapLink(link).split("#", 1)[0];
+  const value = unwrapLink(link).split("#", 1)[0] ?? "";
   if (!value || /^(?:https?|mailto|obsidian):/iu.test(value)) return null;
   const baseParts = directoryForIndexPath(indexPath).split("/").filter(Boolean);
   const parts = [...baseParts];
@@ -63,15 +63,16 @@ function parseNoteEntries(indexPath: string, block: string): IndexEntry[] {
   for (const [offset, line] of block.split(/\r?\n/u).entries()) {
     const match = line.trim().match(NOTE_ENTRY);
     if (!match?.groups) continue;
-    const targetPath = resolveIndexLink(indexPath, match.groups.link);
+    const { link = "", title = "", summary = "", number = "" } = match.groups;
+    const targetPath = resolveIndexLink(indexPath, link);
     if (!targetPath?.toLowerCase().endsWith(".md")) continue;
     entries.push({
       indexPath,
       targetPath,
-      title: match.groups.title.replaceAll("\\[", "[").replaceAll("\\]", "]"),
-      summary: match.groups.summary.trim(),
+      title: title.replaceAll("\\[", "[").replaceAll("\\]", "]"),
+      summary: summary.trim(),
       lineNumber: offset + 1,
-      displayedNumber: Number(match.groups.number)
+      displayedNumber: Number(number)
     });
   }
   return entries;
@@ -82,7 +83,8 @@ function parseChildEntries(indexPath: string, block: string): ChildEntry[] {
   for (const [offset, line] of block.split(/\r?\n/u).entries()) {
     const match = line.trim().match(CHILD_ENTRY);
     if (!match?.groups) continue;
-    const resolved = resolveIndexLink(indexPath, match.groups.link);
+    const { link = "", title = "", summary = "" } = match.groups;
+    const resolved = resolveIndexLink(indexPath, link);
     const targetIndexPath = resolved?.endsWith(`/${INDEX_FILENAME}`) || resolved === INDEX_FILENAME ? resolved : null;
     const encodedDirectory = match.groups.directory?.trim();
     const directoryPath = encodedDirectory
@@ -96,8 +98,8 @@ function parseChildEntries(indexPath: string, block: string): ChildEntry[] {
       indexPath,
       directoryPath,
       targetIndexPath,
-      title: match.groups.title,
-      summary: match.groups.summary.trim(),
+      title,
+      summary: summary.trim(),
       linkMeta: match.groups.meta?.trim() ?? "",
       lineNumber: offset + 1
     });
