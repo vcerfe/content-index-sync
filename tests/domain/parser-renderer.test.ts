@@ -58,8 +58,54 @@ test("v2 renderer keeps continuous numbering and separates shortcut links", () =
   assert(node);
   const text = renderIndex({ node, records, allNodes: topology.nodes, settings: DEFAULT_SETTINGS, existing: null, existingChildEntries: childEntryMap([]) });
   const parsed = parseIndex("A/内容索引.md", text);
+  assert.equal(parsed.format, "v2");
+  assert.deepEqual(parsed.sectionErrors, []);
   assert.equal(parsed.noteEntries.length, 3);
   assert.deepEqual(parsed.noteEntries.map((entry) => entry.displayedNumber), [1, 2, 3]);
   assert.match(text, /## 重要内容[\s\S]*\[直属\]/u);
   assert.match(text, /## 最近新增或更新[\s\S]*\[甲\]/u);
+  assert.doesNotMatch(text, /<!--\s*CONTENT-INDEX/u);
+  assert.match(text, /- \*\*x\*\*（本页收录，1 篇）：INDEX_TODO/u);
+});
+
+test("numbered headings remain valid management boundaries and are preserved", () => {
+  const paths = new Set(["A/x/one.md"]);
+  const topology = buildIndexTopology(paths, DEFAULT_SETTINGS);
+  const records = new Map<string, NoteRecord>([
+    ["A/x/one.md", record("A/x/one.md", "甲", "人工摘要", "A", "2026-08-03T00:00:00Z")]
+  ]);
+  const node = topology.nodes.get("A/内容索引.md");
+  assert(node);
+  const plain = renderIndex({ node, records, allNodes: topology.nodes, settings: DEFAULT_SETTINGS, existing: null, existingChildEntries: childEntryMap([]) });
+  const numbered = plain
+    .replace("## 内容说明", "## 1 内容说明")
+    .replace("## 目录概览", "## 2 目录概览")
+    .replace("## 重要内容", "## 3 重要内容")
+    .replace("## 最近新增或更新", "## 4 最近新增或更新")
+    .replace("## 子目录", "## 5 子目录")
+    .replace("## 全部笔记", "## 6 全部笔记")
+    .replace("### x", "### 6.1 x");
+  const existing = parseIndex("A/内容索引.md", numbered);
+  assert.equal(existing.format, "v2");
+  assert.deepEqual(existing.sectionErrors, []);
+  assert.equal(existing.noteEntries[0]?.targetPath, "A/x/one.md");
+  const updated = renderIndex({
+    node,
+    records,
+    allNodes: topology.nodes,
+    settings: DEFAULT_SETTINGS,
+    existing,
+    existingChildEntries: childEntryMap([existing])
+  });
+  assert.match(updated, /^## 1 内容说明$/mu);
+  assert.match(updated, /^## 6 全部笔记$/mu);
+  assert.match(updated, /^### 6\.1 x$/mu);
+  assert.doesNotMatch(updated, /CONTENT-INDEX/u);
+});
+
+test("a malformed legacy directory marker cannot crash parsing", () => {
+  const text = `# A 内容索引\n\n## 子目录\n\n<!-- CONTENT-INDEX:BEGIN children -->\n- [Child](#Child)（1 篇）：INDEX_TODO <!-- CONTENT-INDEX:DIR A/%E4%ZZ -->\n<!-- CONTENT-INDEX:END children -->\n\n## 全部笔记\n\n<!-- CONTENT-INDEX:BEGIN notes -->\n<!-- CONTENT-INDEX:END notes -->\n`;
+  const parsed = parseIndex("A/内容索引.md", text);
+  assert.equal(parsed.format, "v2_marked");
+  assert.equal(parsed.childEntries[0]?.directoryPath, "A/%E4%ZZ");
 });

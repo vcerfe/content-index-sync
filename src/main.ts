@@ -1,10 +1,10 @@
-import { Notice, Plugin, TFolder, type Menu, type TAbstractFile } from "obsidian";
+import { MarkdownView, Notice, Plugin, TFolder, type Menu, type TAbstractFile, type WorkspaceLeaf } from "obsidian";
 import { EventScheduler } from "./application/event-scheduler";
 import { deepMaintenanceDue, loadContentIndexSettings } from "./application/settings";
 import { SyncCoordinator } from "./application/sync-coordinator";
 import { TransactionService } from "./application/transaction-service";
 import { INDEX_FILENAME } from "./domain/constants";
-import type { ContentIndexSettings, SyncMode, SyncPlan } from "./domain/model";
+import type { ContentIndexSettings, SyncMode, SyncPlan, SyncTask } from "./domain/model";
 import { RuntimeRepository } from "./infrastructure/runtime-repository";
 import { VaultScanner } from "./infrastructure/vault-scanner";
 import type { ContentIndexPluginApi } from "./ui/api";
@@ -120,6 +120,46 @@ export default class ContentIndexSyncPlugin extends Plugin implements ContentInd
     await leaf.openFile(file);
   }
 
+  async openMaintenanceTask(task: SyncTask): Promise<void> {
+    const indexPath = task.ownerIndex ?? task.indexPath;
+    const sourceFile = task.sourceNote ? this.app.vault.getFileByPath(task.sourceNote) : null;
+    const indexFile = indexPath ? this.app.vault.getFileByPath(indexPath) : null;
+    if (!sourceFile && !indexFile) {
+      new Notice("该整理任务关联的文件已经不存在，请先运行快速同步。", 7000);
+      return;
+    }
+    this.settings.lastMaintenanceTaskKey = task.key;
+    await this.saveSettings();
+    if (!sourceFile || !indexFile) {
+      await this.openVaultFile(sourceFile?.path ?? indexFile!.path);
+      await this.refreshMaintenanceView();
+      return;
+    }
+    const sourceLeaf = this.findMarkdownLeaf(sourceFile.path) ?? this.app.workspace.getLeaf(false);
+    await sourceLeaf.openFile(sourceFile);
+    this.app.workspace.setActiveLeaf(sourceLeaf, { focus: false });
+    const indexLeaf = this.findMarkdownLeaf(indexFile.path) ?? this.app.workspace.getLeaf("split", "vertical");
+    await indexLeaf.openFile(indexFile);
+    this.app.workspace.setActiveLeaf(sourceLeaf, { focus: true });
+    await this.refreshMaintenanceView();
+  }
+
+  async continueMaintenanceTask(): Promise<void> {
+    const raw = await this.runtime.readRuntimeText("tasks.json");
+    if (!raw) {
+      new Notice("尚未生成整理任务，请先运行快速同步。", 6000);
+      return;
+    }
+    const payload = JSON.parse(raw) as { tasks?: SyncTask[] };
+    const tasks = (payload.tasks ?? []).filter((task) => ["todo", "review"].includes(task.status));
+    if (tasks.length === 0) {
+      new Notice("目前没有待补充或待复核的摘要。", 5000);
+      return;
+    }
+    const selected = tasks.find((task) => task.key === this.settings.lastMaintenanceTaskKey) ?? tasks[0];
+    if (selected) await this.openMaintenanceTask(selected);
+  }
+
   async openCurrentFileIndex(): Promise<void> {
     const active = this.app.workspace.getActiveFile();
     if (!active || active.extension !== "md") {
@@ -182,6 +222,7 @@ export default class ContentIndexSyncPlugin extends Plugin implements ContentInd
     this.addCommand({ id: "preview-full-maintenance", name: "预览完整维护", callback: () => void this.previewFullMaintenance() });
     this.addCommand({ id: "run-full-maintenance", name: "立即完整维护", callback: () => void this.runSync("full") });
     this.addCommand({ id: "open-maintenance-center", name: "打开维护中心", callback: () => void this.openMaintenanceView() });
+    this.addCommand({ id: "continue-maintenance-task", name: "继续上次索引整理", callback: () => void this.continueMaintenanceTask() });
     this.addCommand({ id: "open-current-note-index", name: "打开当前笔记的索引", callback: () => void this.openCurrentFileIndex() });
   }
 
@@ -194,6 +235,12 @@ export default class ContentIndexSyncPlugin extends Plugin implements ContentInd
     }
     await this.app.workspace.revealLeaf(leaf);
     await this.refreshMaintenanceView();
+  }
+
+  private findMarkdownLeaf(path: string): WorkspaceLeaf | null {
+    return this.app.workspace.getLeavesOfType("markdown").find((leaf) => {
+      return leaf.view instanceof MarkdownView && leaf.view.file?.path === path;
+    }) ?? null;
   }
 
   private addFolderMenu(menu: Menu, file: TAbstractFile): void {

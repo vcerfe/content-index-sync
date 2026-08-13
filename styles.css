@@ -1,13 +1,37 @@
 .content-index-sync-status-card {
   display: grid;
-  gap: 6px;
+  grid-template-columns: repeat(3, minmax(72px, 1fr));
+  gap: 10px;
   margin: 12px 0 16px;
   padding: 12px;
   border: 1px solid var(--background-modifier-border);
   border-radius: var(--radius-m);
   background: var(--background-secondary);
+}
+
+.content-index-sync-status-metric {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 2px;
+  padding: 8px 4px;
+  border-radius: var(--radius-s);
+  background: var(--background-primary);
   color: var(--text-muted);
-  font-size: var(--font-ui-small);
+  font-size: var(--font-ui-smaller);
+}
+
+.content-index-sync-status-metric strong {
+  color: var(--text-normal);
+  font-size: var(--font-ui-large);
+  font-variant-numeric: tabular-nums;
+}
+
+.content-index-sync-status-time {
+  grid-column: 1 / -1;
+  color: var(--text-muted);
+  font-size: var(--font-ui-smaller);
+  line-height: 1.5;
 }
 
 .content-index-sync-toolbar,
@@ -18,7 +42,25 @@
 }
 
 .content-index-sync-toolbar {
-  margin: 12px 0 18px;
+  margin: 12px 0;
+}
+
+.content-index-sync-task-summary,
+.content-index-sync-empty {
+  color: var(--text-muted);
+  font-size: var(--font-ui-small);
+}
+
+.content-index-sync-filters {
+  display: grid;
+  grid-template-columns: minmax(140px, 1fr) auto auto auto;
+  gap: 8px;
+  margin: 14px 0;
+}
+
+.content-index-sync-filters input,
+.content-index-sync-filters select {
+  min-width: 0;
 }
 
 .content-index-sync-summary-table {
@@ -40,13 +82,39 @@
 
 .content-index-sync-index-group {
   margin: 10px 0;
-  padding: 8px 0;
-  border-top: 1px solid var(--background-modifier-border);
+  padding: 10px;
+  border: 1px solid var(--background-modifier-border);
+  border-radius: var(--radius-m);
+  background: var(--background-secondary-alt);
 }
 
 .content-index-sync-index-group > summary {
+  display: flex;
+  align-items: center;
+  gap: 8px;
   cursor: pointer;
   font-weight: 600;
+}
+
+.content-index-sync-group-title {
+  min-width: 0;
+  flex: 1;
+  overflow-wrap: anywhere;
+}
+
+.content-index-sync-group-count {
+  min-width: 24px;
+  padding: 1px 7px;
+  border-radius: 999px;
+  background: var(--background-modifier-hover);
+  color: var(--text-muted);
+  text-align: center;
+  font-size: var(--font-ui-smaller);
+  font-variant-numeric: tabular-nums;
+}
+
+.content-index-sync-group-actions {
+  margin: 10px 0 2px;
 }
 
 .content-index-sync-task {
@@ -57,9 +125,50 @@
   background: var(--background-primary);
 }
 
+.content-index-sync-task.is-current {
+  border-color: var(--interactive-accent);
+  box-shadow: inset 3px 0 0 var(--interactive-accent);
+}
+
+.content-index-sync-task-heading {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 7px;
+  margin-bottom: 6px;
+}
+
 .content-index-sync-task-title {
-  margin-bottom: 5px;
+  min-width: 120px;
+  flex: 1;
   font-weight: 600;
+}
+
+.content-index-sync-badge,
+.content-index-sync-current-label {
+  padding: 2px 7px;
+  border-radius: 999px;
+  background: var(--background-modifier-hover);
+  color: var(--text-muted);
+  font-size: var(--font-ui-smaller);
+  white-space: nowrap;
+}
+
+.content-index-sync-badge.status-todo,
+.content-index-sync-badge.status-review {
+  background: rgba(var(--color-yellow-rgb), 0.16);
+  color: var(--color-yellow);
+}
+
+.content-index-sync-badge.status-missing,
+.content-index-sync-badge.status-blocked_delete,
+.content-index-sync-badge.status-blocked_change {
+  background: rgba(var(--color-red-rgb), 0.14);
+  color: var(--color-red);
+}
+
+.content-index-sync-current-label {
+  color: var(--interactive-accent);
 }
 
 .content-index-sync-task-path,
@@ -76,4 +185,30 @@
 
 .content-index-sync-task-actions {
   margin-top: 9px;
+}
+
+.content-index-sync-confirm-path {
+  margin: 12px 0;
+  padding: 10px;
+  border-radius: var(--radius-s);
+  background: var(--background-secondary);
+  overflow-wrap: anywhere;
+  font-family: var(--font-monospace);
+  font-size: var(--font-ui-small);
+}
+
+.content-index-sync-modal-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+}
+
+@media (max-width: 700px) {
+  .content-index-sync-filters {
+    grid-template-columns: 1fr 1fr;
+  }
+
+  .content-index-sync-filters input {
+    grid-column: 1 / -1;
+  }
 }

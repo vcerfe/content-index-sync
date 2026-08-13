@@ -198,6 +198,22 @@ test("an index-field-only change refreshes recent activity without invalidating 
   assert.equal(changed?.activityAt, "2026-08-13T00:00:00Z");
 });
 
+test("a marked 2.0 index migrates to pure headings without losing manual fields", () => {
+  const plan = buildSyncPlan({
+    mode: "full",
+    now: "2026-08-13T00:00:00Z",
+    scannedNotes: [scanned("A/note.md", "old")],
+    existingIndexes: new Map([["A/内容索引.md", v2Index()]]),
+    previousState: stateFor("A/note.md", "old"),
+    settings: DEFAULT_SETTINGS
+  });
+  const target = plan.writes.find((write) => write.path === "A/内容索引.md")?.afterText ?? "";
+  assert.doesNotMatch(target, /<!--\s*CONTENT-INDEX/u);
+  assert.match(target, /^## 内容说明$/mu);
+  assert.match(target, /1\. \[人工标题\]\(note\.md\)：人工摘要/u);
+  assert.equal(plan.validation.sectionErrors.length, 0);
+});
+
 test("a confirmed deletion removes the missing record", () => {
   const plan = buildSyncPlan({
     mode: "full",

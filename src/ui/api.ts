@@ -1,4 +1,4 @@
-import type { ContentIndexSettings, SyncPlan } from "../domain/model";
+import type { ContentIndexSettings, SyncPlan, SyncTask } from "../domain/model";
 import type { RuntimeRepository } from "../infrastructure/runtime-repository";
 
 export interface ContentIndexPluginApi {
@@ -8,6 +8,8 @@ export interface ContentIndexPluginApi {
   runSync(kind: "incremental" | "full" | "migration", confirmedDeletedPaths?: ReadonlySet<string>): Promise<SyncPlan | null>;
   previewFullMaintenance(): Promise<SyncPlan | null>;
   openVaultFile(path: string): Promise<void>;
+  openMaintenanceTask(task: SyncTask): Promise<void>;
+  continueMaintenanceTask(): Promise<void>;
   openCurrentFileIndex(): Promise<void>;
   refreshMaintenanceView(): Promise<void>;
 }

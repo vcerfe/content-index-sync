@@ -1,4 +1,4 @@
-import { MANAGED_BLOCKS, MISSING_MARKER } from "./constants";
+import { MISSING_MARKER } from "./constants";
 import type { ContentIndexSettings, IndexTopology, NoteRecord, ValidationResult } from "./model";
 import { parseIndex } from "./index-parser";
 import {
@@ -26,17 +26,14 @@ export function validateIndexDocuments(input: ValidationInput): ValidationResult
   const childCoverage = new Map<string, string[]>();
   const brokenNoteLinks = new Set<string>();
   const brokenChildLinks = new Set<string>();
-  const markerMissing: string[] = [];
+  const sectionErrors: string[] = [];
   const numberingErrors: string[] = [];
   const rootNavigationErrors: string[] = [];
 
   for (const [indexPath, text] of input.indexDocuments) {
     const parsed = parseIndex(indexPath, text);
-    if (parsed.format !== "v2") markerMissing.push(indexPath);
-    else {
-      const missing = MANAGED_BLOCKS.filter((name) => parsed.missingBlocks.includes(name));
-      if (missing.length > 0) markerMissing.push(`${indexPath}: ${missing.join(", ")}`);
-    }
+    if (parsed.format !== "v2") sectionErrors.push(`${indexPath}: format=${parsed.format}`);
+    for (const error of parsed.sectionErrors) sectionErrors.push(`${indexPath}: ${error}`);
     const displayed = parsed.noteEntries.map((entry) => entry.displayedNumber);
     const expected = displayed.map((_, index) => index + 1);
     if (displayed.some((value, index) => value !== expected[index])) numberingErrors.push(indexPath);
@@ -108,7 +105,7 @@ export function validateIndexDocuments(input: ValidationInput): ValidationResult
     misplacedChildCoverage,
     brokenNoteLinks: [...brokenNoteLinks].sort(),
     brokenChildLinks: [...brokenChildLinks].sort(),
-    markerMissing: markerMissing.sort(),
+    sectionErrors: sectionErrors.sort(),
     numberingErrors: numberingErrors.sort(),
     rootNavigationErrors
   };

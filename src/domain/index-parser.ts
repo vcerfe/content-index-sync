@@ -23,7 +23,7 @@ import {
 const NOTE_ENTRY = /^(?<number>\d+)\.\s+\[(?<title>.*?)\]\((?<link><[^>]*>|(?:\\\)|[^)])*)\)\s*[：:]\s*(?<summary>.*)$/u;
 const LINKED_CHILD_ENTRY = /^[-*+]\s+\[(?<title>.*?)\]\((?<link><[^>]*>|(?:\\\)|[^)])*)\)(?<meta>\s*[（(][^：:\n]*[）)])?\s*[：:]\s*(?<summary>.*?)(?:\s*<!--\s*CONTENT-INDEX:DIR\s+(?<directory>.*?)\s*-->)?$/u;
 const LOCAL_CHILD_ENTRY = /^[-*+]\s+\*\*(?<title>.*?)\*\*(?<meta>\s*[（(][^：:\n]*[）)])?\s*[：:]\s*(?<summary>.*)$/u;
-const NUMBERED_HEADING_PREFIX = /^(?:(?:\d+|[A-Z]|[IVXLCDM]+)\.)*(?:\d+|[A-Z]|[IVXLCDM]+)(?:\s*[)—:.-])?\s+/u;
+const NUMBERED_HEADING_PREFIX = /^(?:\d+|[A-Z]|[IVXLCDM]+)(?:\.(?:\d+|[A-Z]|[IVXLCDM]+))*(?:\.)?(?:\s*[)—:.-])?\s+/u;
 
 const SECTION_ALIASES = new Map<string, IndexSectionKey>([
   ...Object.entries(INDEX_SECTION_LABELS).map(([key, label]) => [label, key as IndexSectionKey] as const),
@@ -98,10 +98,8 @@ export function resolveIndexLink(indexPath: string, link: string): string | null
 }
 
 export function normalizeIndexHeadingLabel(value: string): string {
-  let label = value.trim().replace(/\s+#+\s*$/u, "").replace(/\s+\^[\w-]+$/u, "").trim();
-  const withoutNumber = label.replace(NUMBERED_HEADING_PREFIX, "").trim();
-  if (SECTION_ALIASES.has(withoutNumber)) label = withoutNumber;
-  return label;
+  const label = value.trim().replace(/\s+#+\s*$/u, "").replace(/\s+\^[\w-]+$/u, "").trim();
+  return label.replace(NUMBERED_HEADING_PREFIX, "").trim();
 }
 
 function scanHeadings(text: string): HeadingToken[] {
@@ -309,7 +307,7 @@ export function parseIndex(path: string, text: string): ParsedIndex {
     text,
     format,
     description: format === "v2"
-      ? notesSection && headingData.sections.description?.body.trim() || TODO_MARKER
+      ? headingData.sections.description?.body.trim() || TODO_MARKER
       : extractManagedBlock(text, "description")?.trim() || TODO_MARKER,
     noteEntries: parseNoteEntries(path, markedNotes ?? legacyNotes ?? notesSection?.body ?? text, notesSection?.lineNumber ?? 0),
     childEntries: parseChildEntries(path, markedChildren ?? legacyChildren ?? childrenSection?.body ?? "", childrenSection?.lineNumber ?? 0),

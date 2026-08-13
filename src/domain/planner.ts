@@ -293,11 +293,11 @@ export function buildSyncPlan(input: BuildPlanInput): SyncPlan {
     const beforeText = input.existingIndexes.get(indexPath) ?? null;
     targetDocuments.set(indexPath, afterText);
     if (beforeText !== afterText) {
-      const canonicalRewrite = existing && (existing.format !== "v2" || existing.missingBlocks.length > 0);
+      const canonicalRewrite = existing && (existing.format !== "v2" || existing.sectionErrors.length > 0);
       if (canonicalRewrite && existing.unmanagedContent.length > 0) {
         blockedChanges.push({
           path: indexPath,
-          reasons: ["旧格式或损坏的索引在托管区块外存在用户内容，无法安全自动重建"]
+          reasons: ["旧格式或结构损坏的索引在标准标题区域外存在用户内容，无法安全自动重建"]
         });
       } else {
         writes.push({ path: indexPath, beforeText, afterText });
@@ -311,7 +311,7 @@ export function buildSyncPlan(input: BuildPlanInput): SyncPlan {
   for (const [indexPath, parsed] of parsedIndexes) {
     if (targetIndexes.has(indexPath)) continue;
     const reasons: string[] = [];
-    if (parsed.unmanagedContent.length > 0) reasons.push("托管区块外存在用户内容");
+    if (parsed.unmanagedContent.length > 0) reasons.push("标准标题区域外存在用户内容");
     const references = input.externalIndexReferences?.get(indexPath) ?? [];
     if (references.length > 0) reasons.push(`仍被 ${references.length} 篇笔记引用`);
     if (reasons.length > 0) blockedDeletions.push({ path: indexPath, reasons });
@@ -355,7 +355,7 @@ export function buildSyncPlan(input: BuildPlanInput): SyncPlan {
       title: blocked.path,
       indexPath: blocked.path,
       reason: blocked.reasons.join("；"),
-      actionHint: "先把个人内容移入正式笔记或受管理的内容说明区块，再重新执行完整维护。",
+      actionHint: "先把个人内容移入正式笔记或“内容说明”，再重新执行完整维护。",
       changedAt: input.now
     });
   }

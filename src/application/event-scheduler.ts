@@ -24,6 +24,10 @@ export class EventScheduler {
   }
 
   queueModify(file: TAbstractFile): void {
+    if (this.isContentIndex(file)) {
+      this.schedule(this.getSettings().modifyDebounceMs);
+      return;
+    }
     if (!this.acceptedFile(file)) return;
     this.forcePaths.add(file.path);
     this.schedule(this.getSettings().modifyDebounceMs);
@@ -56,6 +60,10 @@ export class EventScheduler {
 
   private acceptedFile(file: TAbstractFile): file is TFile {
     return "extension" in file && file.extension === "md" && file.name !== INDEX_FILENAME && this.acceptedPath(file.path);
+  }
+
+  private isContentIndex(file: TAbstractFile): file is TFile {
+    return "extension" in file && file.extension === "md" && file.name === INDEX_FILENAME && this.acceptedPath(file.path);
   }
 
   private acceptedPath(path: string): boolean {
