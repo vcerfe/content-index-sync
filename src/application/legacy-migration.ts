@@ -17,11 +17,7 @@ export function convertLegacyState(value: LegacyRuntimeState | null, now: string
   if (!value?.files) return null;
   const notes: Record<string, NoteRecord> = {};
   for (const [path, raw] of Object.entries(value.files)) {
-    const activityAt = stringValue(raw, "task_changed_at")
-      ?? stringValue(raw, "first_seen_at")
-      ?? stringValue(raw, "last_seen")
-      ?? now;
-    const firstSeenAt = stringValue(raw, "first_seen_at") ?? stringValue(raw, "last_seen") ?? activityAt;
+    const firstSeenAt = stringValue(raw, "first_seen_at") ?? stringValue(raw, "last_seen") ?? now;
     const status = statusValue(raw.summary_status);
     notes[path] = {
       path,
@@ -40,7 +36,8 @@ export function convertLegacyState(value: LegacyRuntimeState | null, now: string
       contentRole: null,
       sourceType: null,
       contentDate: null,
-      activityAt: activityAt.includes("T") ? activityAt : `${activityAt}T00:00:00Z`,
+      activityAt: null,
+      activitySource: "unknown",
       firstSeenAt: firstSeenAt.includes("T") ? firstSeenAt : `${firstSeenAt}T00:00:00Z`,
       lastSeenAt: now
     };

@@ -3,6 +3,7 @@ import type {
   BlockedDeletion,
   BlockedIndexChange,
   ContentIndexSettings,
+  ActivitySource,
   NoteRecord,
   ParsedIndex,
   RuntimeState,
@@ -117,7 +118,24 @@ function buildCurrentRecord(
   }
   const title = titleChoice(input.mode, scanned, old, existingEntry?.title);
   const firstSeenAt = old?.firstSeenAt || input.now;
-  const activityAt = isNew || meaningfulChanged ? input.now : old?.activityAt || firstSeenAt;
+  let activityAt: string | null;
+  let activitySource: ActivitySource;
+  if (isNew || meaningfulChanged) {
+    activityAt = input.now;
+    activitySource = "observed";
+  } else if (legacyMigrationBaseline) {
+    activityAt = scanned.contentDate ? `${scanned.contentDate}T00:00:00.000Z` : null;
+    activitySource = scanned.contentDate ? "content_date" : "unknown";
+  } else if (old?.activitySource) {
+    activityAt = old.activityAt;
+    activitySource = old.activitySource;
+  } else if (old && old.firstSeenAt === input.previousState?.generatedAt) {
+    activityAt = old.activityAt;
+    activitySource = "observed";
+  } else {
+    activityAt = scanned.contentDate ? `${scanned.contentDate}T00:00:00.000Z` : null;
+    activitySource = scanned.contentDate ? "content_date" : "unknown";
+  }
   return {
     record: {
       path: scanned.path,
@@ -137,6 +155,7 @@ function buildCurrentRecord(
       sourceType: scanned.sourceType,
       contentDate: scanned.contentDate,
       activityAt,
+      activitySource,
       firstSeenAt,
       lastSeenAt: input.now,
       ...(previousPath ? { previousPath } : {})
@@ -172,7 +191,7 @@ function taskForRecord(record: NoteRecord): SyncTask | null {
     ownerIndex: record.ownerIndex,
     reason: reason[record.summaryStatus],
     actionHint: hint[record.summaryStatus],
-    changedAt: record.activityAt
+    changedAt: record.activityAt ?? record.lastSeenAt
   };
 }
 
@@ -241,7 +260,8 @@ export function buildSyncPlan(input: BuildPlanInput): SyncPlan {
       contentRole: old?.contentRole ?? null,
       sourceType: old?.sourceType ?? null,
       contentDate: old?.contentDate ?? null,
-      activityAt: old?.activityAt ?? input.now,
+      activityAt: old?.activityAt ?? null,
+      activitySource: old?.activitySource ?? "unknown",
       firstSeenAt: old?.firstSeenAt ?? input.now,
       lastSeenAt: input.now
     });

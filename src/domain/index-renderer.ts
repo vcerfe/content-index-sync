@@ -80,7 +80,8 @@ function renderImportant(context: RenderContext): string {
 
 function renderRecent(context: RenderContext): string {
   return descendantRecords(context)
-    .sort((left, right) => right.activityAt.localeCompare(left.activityAt) || left.path.localeCompare(right.path))
+    .filter((record) => record.activityAt !== null && record.activitySource !== "unknown")
+    .sort((left, right) => (right.activityAt ?? "").localeCompare(left.activityAt ?? "") || left.path.localeCompare(right.path))
     .slice(0, context.settings.recentCount)
     .map((record) => {
       const link = formatLink(relativePath(context.node.directoryPath, record.path));

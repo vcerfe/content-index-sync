@@ -25,6 +25,7 @@ function record(path: string, title: string, summary: string, importance: string
     sourceType: null,
     contentDate: null,
     activityAt,
+    activitySource: "observed",
     firstSeenAt: activityAt,
     lastSeenAt: activityAt
   };

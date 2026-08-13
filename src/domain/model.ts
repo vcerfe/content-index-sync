@@ -2,6 +2,7 @@ export type SummaryStatus = "done" | "todo" | "review" | "missing" | "moved" | "
 export type FileStatus = "present" | "missing";
 export type TitleSource = "frontmatter" | "heading" | "filename" | "index-manual";
 export type SyncMode = "incremental" | "full" | "migration";
+export type ActivitySource = "observed" | "content_date" | "unknown";
 
 export interface ContentIndexSettings {
   schemaVersion: 2;
@@ -58,7 +59,8 @@ export interface NoteRecord {
   contentRole: string | null;
   sourceType: string | null;
   contentDate: string | null;
-  activityAt: string;
+  activityAt: string | null;
+  activitySource: ActivitySource;
   firstSeenAt: string;
   lastSeenAt: string;
   previousPath?: string;

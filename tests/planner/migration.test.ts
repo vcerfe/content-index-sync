@@ -45,6 +45,7 @@ function stateFor(path: string, hash: string, summary = "人工摘要"): Runtime
         sourceType: "original",
         contentDate: "2026-08-01",
         activityAt: "2026-08-01T00:00:00Z",
+        activitySource: "observed",
         firstSeenAt: "2026-08-01T00:00:00Z",
         lastSeenAt: "2026-08-01T00:00:00Z"
       }
@@ -81,6 +82,7 @@ test("migration preserves a v1 manual title and summary without false review", (
         sourceType: null,
         contentDate: null,
         activityAt: "2026-08-01T00:00:00Z",
+        activitySource: "observed",
         firstSeenAt: "2026-08-01T00:00:00Z",
         lastSeenAt: "2026-08-01T00:00:00Z"
       }
@@ -125,6 +127,7 @@ test("a missing note remains in its index until explicitly confirmed", () => {
         sourceType: null,
         contentDate: null,
         activityAt: "2026-08-01T00:00:00Z",
+        activitySource: "observed",
         firstSeenAt: "2026-08-01T00:00:00Z",
         lastSeenAt: "2026-08-01T00:00:00Z"
       }

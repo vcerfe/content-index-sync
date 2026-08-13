@@ -1,147 +1,79 @@
-.content-index-sync-output {
-  max-height: 70vh;
-  overflow: auto;
-  white-space: pre-wrap;
-}
-
-.content-index-sync-toolbar {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 8px;
-  margin: 12px 0;
-}
-
-.content-index-sync-excluded-list {
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-  margin: 0 0 16px;
-}
-
-.content-index-sync-excluded-item,
-.content-index-sync-folder-row {
+.content-index-sync-status-card {
   display: grid;
-  grid-template-columns: minmax(0, 1fr) auto;
-  align-items: center;
-  gap: 8px;
-  border: 1px solid var(--background-modifier-border);
-  border-radius: 6px;
-  padding: 7px 8px;
-  background: var(--background-primary);
-}
-
-.content-index-sync-excluded-path,
-.content-index-sync-folder-path {
-  min-width: 0;
-  color: var(--text-muted);
-  font-size: var(--font-ui-small);
-  overflow-wrap: anywhere;
-}
-
-.content-index-sync-excluded-remove {
-  grid-column: 2;
-  grid-row: 1;
-}
-
-.content-index-sync-excluded-empty {
-  color: var(--text-muted);
-  font-size: var(--font-ui-small);
-}
-
-.content-index-sync-folder-breadcrumb {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 2px;
-  margin: 0 0 10px;
-}
-
-.content-index-sync-folder-separator {
-  color: var(--text-muted);
-}
-
-.content-index-sync-folder-search {
-  width: 100%;
-  margin-bottom: 10px;
-}
-
-.content-index-sync-folder-list {
-  display: flex;
-  flex-direction: column;
   gap: 6px;
-  max-height: 52vh;
-  overflow: auto;
-}
-
-.content-index-sync-folder-row {
-  grid-template-columns: minmax(0, 1fr) auto;
-}
-
-.content-index-sync-folder-open {
-  min-width: 0;
-  overflow: hidden;
-  text-align: left;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.content-index-sync-folder-path {
-  grid-column: 1;
-  grid-row: 2;
-}
-
-.content-index-sync-index-group {
-  border-top: 1px solid var(--background-modifier-border);
-  margin: 6px 0;
-  padding: 10px 0;
-}
-
-.content-index-sync-missing-group {
-  border-left: 3px solid var(--background-modifier-border);
-  margin: 8px 0 10px;
-  padding-left: 10px;
-}
-
-.content-index-sync-index-summary {
-  cursor: pointer;
-  line-height: 1.45;
-}
-
-.content-index-sync-index-folder {
-  font-weight: 700;
-  overflow-wrap: anywhere;
-}
-
-.content-index-sync-index-count,
-.content-index-sync-index-statuses {
-  color: var(--text-muted);
-  font-size: var(--font-ui-small);
-}
-
-.content-index-sync-task {
+  margin: 12px 0 16px;
+  padding: 12px;
   border: 1px solid var(--background-modifier-border);
-  border-radius: 6px;
-  padding: 10px;
-  margin: 8px 0;
-  background: var(--background-primary);
-}
-
-.content-index-sync-task-title {
-  font-weight: 600;
-  margin-bottom: 6px;
-}
-
-.content-index-sync-task-path,
-.content-index-sync-task-hint {
+  border-radius: var(--radius-m);
+  background: var(--background-secondary);
   color: var(--text-muted);
   font-size: var(--font-ui-small);
-  line-height: 1.45;
-  overflow-wrap: anywhere;
 }
 
+.content-index-sync-toolbar,
 .content-index-sync-task-actions {
   display: flex;
   flex-wrap: wrap;
   gap: 8px;
-  margin-top: 8px;
+}
+
+.content-index-sync-toolbar {
+  margin: 12px 0 18px;
+}
+
+.content-index-sync-summary-table {
+  width: 100%;
+  margin: 12px 0;
+  border-collapse: collapse;
+}
+
+.content-index-sync-summary-table td {
+  padding: 6px 8px;
+  border-bottom: 1px solid var(--background-modifier-border);
+}
+
+.content-index-sync-summary-table td:last-child {
+  width: 1%;
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+}
+
+.content-index-sync-index-group {
+  margin: 10px 0;
+  padding: 8px 0;
+  border-top: 1px solid var(--background-modifier-border);
+}
+
+.content-index-sync-index-group > summary {
+  cursor: pointer;
+  font-weight: 600;
+}
+
+.content-index-sync-task {
+  margin: 9px 0;
+  padding: 10px;
+  border: 1px solid var(--background-modifier-border);
+  border-radius: var(--radius-s);
+  background: var(--background-primary);
+}
+
+.content-index-sync-task-title {
+  margin-bottom: 5px;
+  font-weight: 600;
+}
+
+.content-index-sync-task-path,
+.content-index-sync-task-hint {
+  overflow-wrap: anywhere;
+  color: var(--text-muted);
+  font-size: var(--font-ui-small);
+  line-height: 1.5;
+}
+
+.content-index-sync-task-hint {
+  margin-top: 4px;
+}
+
+.content-index-sync-task-actions {
+  margin-top: 9px;
 }
