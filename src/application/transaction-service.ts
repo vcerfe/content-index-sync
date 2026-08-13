@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import type { App, TFile } from "obsidian";
+import type { App } from "obsidian";
 import { sha256 } from "../domain/metadata";
 import type { SyncPlan, TransactionOperation, TransactionRecord } from "../domain/model";
 import { validationFailureCount } from "../domain/validator";
@@ -43,6 +43,7 @@ export class TransactionService {
 
   async execute(plan: SyncPlan, hooks: TransactionHooks): Promise<void> {
     if (plan.blockedDeletions.length > 0) throw new Error("Full maintenance has blocked index deletions; resolve them before applying the plan.");
+    if (plan.blockedChanges.length > 0) throw new Error("Full maintenance has blocked index rewrites; resolve them before applying the plan.");
     if (validationFailureCount(plan.validation) > 0) throw new Error("Target index plan failed validation and cannot be written.");
     const transaction = this.transactionFromPlan(plan);
     for (const operation of transaction.operations.filter((item) => item.kind === "delete")) {

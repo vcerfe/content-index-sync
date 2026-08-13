@@ -1,4 +1,4 @@
-import { ItemView, Notice, WorkspaceLeaf } from "obsidian";
+import { ItemView, Notice, type WorkspaceLeaf } from "obsidian";
 import type { SyncTask } from "../domain/model";
 import type { ContentIndexPluginApi } from "./api";
 

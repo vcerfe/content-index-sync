@@ -1,4 +1,4 @@
-import { App, PluginSettingTab, Setting } from "obsidian";
+import { PluginSettingTab, Setting, type App } from "obsidian";
 import type { ContentIndexPluginApi } from "./api";
 
 function parseFolderLines(value: string): string[] {

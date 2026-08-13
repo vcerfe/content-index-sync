@@ -23,6 +23,7 @@ export class PlanModal extends Modal {
       ["将更新或创建", this.plan.writes.length],
       ["将移入回收站", this.plan.deletions.length],
       ["阻止删除", this.plan.blockedDeletions.length],
+      ["阻止改写", this.plan.blockedChanges.length],
       ["笔记新增", this.plan.newFiles.length],
       ["笔记变化", this.plan.changedFiles.length],
       ["笔记缺失", this.plan.missingFiles.length],
@@ -41,6 +42,12 @@ export class PlanModal extends Modal {
         contentEl.createEl("p", { text: `${item.path}：${item.reasons.join("；")}` });
       }
     }
+    if (this.plan.blockedChanges.length > 0) {
+      contentEl.createEl("h3", { text: "被阻止的索引改写" });
+      for (const item of this.plan.blockedChanges) {
+        contentEl.createEl("p", { text: `${item.path}：${item.reasons.join("；")}` });
+      }
+    }
     if (this.plan.topology.overlongIndexes.length > 0) {
       contentEl.createEl("h3", { text: "无法自动拆分的长索引" });
       for (const path of this.plan.topology.overlongIndexes) contentEl.createEl("p", { text: path });
@@ -49,7 +56,9 @@ export class PlanModal extends Modal {
     actions.createEl("button", { text: "关闭" }).onclick = () => this.close();
     if (this.applyLabel && this.onApply) {
       const button = actions.createEl("button", { text: this.applyLabel, cls: "mod-cta" });
-      button.disabled = validationFailureCount(this.plan.validation) > 0 || this.plan.blockedDeletions.length > 0;
+      button.disabled = validationFailureCount(this.plan.validation) > 0
+        || this.plan.blockedDeletions.length > 0
+        || this.plan.blockedChanges.length > 0;
       button.onclick = async () => {
         button.disabled = true;
         await this.onApply?.();

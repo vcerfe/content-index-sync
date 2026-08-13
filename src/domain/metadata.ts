@@ -75,11 +75,7 @@ export function semanticText(text: string): string {
   let content = normalized;
   if (normalized.startsWith("---\n")) {
     const end = normalized.indexOf("\n---", 4);
-    if (end !== -1) {
-      const ignoredFields = /^(?:title|aliases|tags|content_role|source_type|importance|date|created|updated):/iu;
-      const frontmatter = normalized.slice(4, end).split("\n").filter((line) => !ignoredFields.test(line.trim())).join("\n");
-      content = `---\n${frontmatter}\n---${normalized.slice(end + 4)}`;
-    }
+    if (end !== -1) content = normalized.slice(end + 4).replace(/^\n/u, "");
   }
   return content
     .split("\n")

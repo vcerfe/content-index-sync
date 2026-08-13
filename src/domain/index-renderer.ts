@@ -1,9 +1,8 @@
-import { BLOCK_PREFIX, INDEX_FILENAME, MANAGED_BLOCKS, TODO_MARKER } from "./constants";
+import { BLOCK_PREFIX, MANAGED_BLOCKS, TODO_MARKER } from "./constants";
 import type { ChildEntry, ContentIndexSettings, IndexNode, NoteRecord, ParsedIndex } from "./model";
 import { extractManagedBlock } from "./index-parser";
 import {
   basename,
-  directoryForIndexPath,
   indexPathForDirectory,
   isWithin,
   markdownAnchor,

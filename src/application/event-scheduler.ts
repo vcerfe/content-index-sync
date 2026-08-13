@@ -1,4 +1,4 @@
-import type { App, TAbstractFile, TFile, TFolder } from "obsidian";
+import type { App, TAbstractFile, TFile } from "obsidian";
 import type { ContentIndexSettings } from "../domain/model";
 import { INDEX_FILENAME } from "../domain/constants";
 import { isWithin, shouldSkipPath } from "../domain/path-utils";

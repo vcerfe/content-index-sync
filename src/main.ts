@@ -1,4 +1,4 @@
-import { Menu, Notice, Plugin, TFolder, type TAbstractFile } from "obsidian";
+import { Notice, Plugin, TFolder, type Menu, type TAbstractFile } from "obsidian";
 import { EventScheduler } from "./application/event-scheduler";
 import { deepMaintenanceDue, loadContentIndexSettings } from "./application/settings";
 import { SyncCoordinator } from "./application/sync-coordinator";
@@ -156,10 +156,10 @@ export default class ContentIndexSyncPlugin extends Plugin implements ContentInd
       new Notice("Content Index Sync 2.0 已加载，请预览并执行索引迁移。", 9000);
       return;
     }
-    if (deepMaintenanceDue(this.settings)) await this.previewFullMaintenance();
+    if (deepMaintenanceDue(this.settings)) await this.runSync("full");
     else if (this.settings.automaticIncrementalSync) await this.runSync("incremental");
     this.deepMaintenanceTimer = window.setInterval(() => {
-      if (deepMaintenanceDue(this.settings)) void this.previewFullMaintenance();
+      if (deepMaintenanceDue(this.settings)) void this.runSync("full");
     }, 12 * 60 * 60 * 1000);
     this.registerInterval(this.deepMaintenanceTimer);
   }

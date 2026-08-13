@@ -132,9 +132,14 @@ export interface BlockedDeletion {
   reasons: string[];
 }
 
+export interface BlockedIndexChange {
+  path: string;
+  reasons: string[];
+}
+
 export interface SyncTask {
   key: string;
-  status: SummaryStatus | "overlong" | "blocked_delete";
+  status: SummaryStatus | "overlong" | "blocked_delete" | "blocked_change";
   title: string;
   sourceNote?: string;
   ownerIndex?: string;
@@ -152,6 +157,7 @@ export interface SyncPlan {
   writes: IndexWrite[];
   deletions: string[];
   blockedDeletions: BlockedDeletion[];
+  blockedChanges: BlockedIndexChange[];
   tasks: SyncTask[];
   movedFiles: Map<string, string>;
   newFiles: string[];

@@ -1,6 +1,7 @@
 import { INDEX_FILENAME, MISSING_MARKER, REVIEW_MARKER, TODO_MARKER } from "./constants";
 import type {
   BlockedDeletion,
+  BlockedIndexChange,
   ContentIndexSettings,
   NoteRecord,
   ParsedIndex,
@@ -96,8 +97,9 @@ function buildCurrentRecord(
   ownerIndex: string
 ): { record: NoteRecord; changed: boolean; isNew: boolean } {
   const isNew = !old && !existingEntry;
-  const semanticChanged = Boolean(old && old.semanticHash !== scanned.semanticHash);
-  const indexFieldsChanged = Boolean(old && old.indexFieldsHash !== scanned.indexFieldsHash);
+  const legacyMigrationBaseline = input.mode === "migration" && Boolean(old) && !old?.indexFieldsHash;
+  const semanticChanged = Boolean(old && !legacyMigrationBaseline && old.semanticHash !== scanned.semanticHash);
+  const indexFieldsChanged = Boolean(old && !legacyMigrationBaseline && old.indexFieldsHash !== scanned.indexFieldsHash);
   const meaningfulChanged = semanticChanged || indexFieldsChanged;
   const selectedSummary = existingEntry?.summary || old?.summary || TODO_MARKER;
   let status: SummaryStatus = summaryStatus(selectedSummary);
@@ -245,9 +247,19 @@ export function buildSyncPlan(input: BuildPlanInput): SyncPlan {
     });
   }
 
+  for (const record of records.values()) {
+    if (record.fileStatus !== "missing") continue;
+    const node = topology.nodes.get(record.ownerIndex);
+    if (!node || node.ownedNotes.includes(record.path)) continue;
+    node.ownedNotes.push(record.path);
+    node.ownedNotes.sort();
+    node.visibleItemCount += 1;
+  }
+
   const recordMap = indexRecordMap(records.values());
   const targetDocuments = new Map<string, string>();
   const writes = [];
+  const blockedChanges: BlockedIndexChange[] = [];
   for (const [indexPath, node] of topology.nodes) {
     const existing = parsedIndexes.get(indexPath) ?? null;
     const afterText = renderIndex({
@@ -260,7 +272,17 @@ export function buildSyncPlan(input: BuildPlanInput): SyncPlan {
     });
     const beforeText = input.existingIndexes.get(indexPath) ?? null;
     targetDocuments.set(indexPath, afterText);
-    if (beforeText !== afterText) writes.push({ path: indexPath, beforeText, afterText });
+    if (beforeText !== afterText) {
+      const canonicalRewrite = existing && (existing.format !== "v2" || existing.missingBlocks.length > 0);
+      if (canonicalRewrite && existing.unmanagedContent.length > 0) {
+        blockedChanges.push({
+          path: indexPath,
+          reasons: ["旧格式或损坏的索引在托管区块外存在用户内容，无法安全自动重建"]
+        });
+      } else {
+        writes.push({ path: indexPath, beforeText, afterText });
+      }
+    }
   }
 
   const targetIndexes = new Set(topology.nodes.keys());
@@ -306,6 +328,17 @@ export function buildSyncPlan(input: BuildPlanInput): SyncPlan {
       changedAt: input.now
     });
   }
+  for (const blocked of blockedChanges) {
+    tasks.push({
+      key: `blocked_change\u001f${blocked.path}`,
+      status: "blocked_change",
+      title: blocked.path,
+      indexPath: blocked.path,
+      reason: blocked.reasons.join("；"),
+      actionHint: "先把个人内容移入正式笔记或受管理的内容说明区块，再重新执行完整维护。",
+      changedAt: input.now
+    });
+  }
   tasks.sort((left, right) => right.changedAt.localeCompare(left.changedAt) || left.key.localeCompare(right.key));
 
   const nextState: RuntimeState = {
@@ -322,6 +355,7 @@ export function buildSyncPlan(input: BuildPlanInput): SyncPlan {
     writes,
     deletions: deletions.sort(),
     blockedDeletions,
+    blockedChanges,
     tasks,
     movedFiles,
     newFiles: newFiles.sort(),

@@ -1,6 +1,6 @@
 import type { App } from "obsidian";
 import { buildSyncPlan } from "../domain/planner";
-import type { ContentIndexSettings, RuntimeState, SyncMode, SyncPlan } from "../domain/model";
+import type { ContentIndexSettings, SyncMode, SyncPlan } from "../domain/model";
 import { parseIndex } from "../domain/index-parser";
 import { validateIndexDocuments, validationFailureCount } from "../domain/validator";
 import type { RuntimeRepository } from "../infrastructure/runtime-repository";
@@ -117,6 +117,7 @@ export class SyncCoordinator {
       writes: plan.writes.length,
       deletions: plan.deletions.length,
       blockedDeletions: plan.blockedDeletions.length,
+      blockedChanges: plan.blockedChanges.length,
       newFiles: plan.newFiles.length,
       changedFiles: plan.changedFiles.length,
       missingFiles: plan.missingFiles.length,

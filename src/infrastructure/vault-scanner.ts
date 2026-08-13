@@ -1,5 +1,5 @@
 import ignore, { type Ignore } from "ignore";
-import { type App, TFile } from "obsidian";
+import type { App, TFile } from "obsidian";
 import { INDEX_FILENAME } from "../domain/constants";
 import type { ContentIndexSettings, NoteRecord, RuntimeState, ScannedNote } from "../domain/model";
 import { indexFieldsHash, parseMetadata, semanticText, sha256 } from "../domain/metadata";
