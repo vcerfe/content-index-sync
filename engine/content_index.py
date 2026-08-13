@@ -736,6 +736,16 @@ def add_marker(marker: str, summary: str | None) -> str:
     return f"{marker}：{summary}"
 
 
+def remove_leading_marker(marker: str, summary: str | None) -> str:
+    summary = (summary or "").strip()
+    if summary == marker:
+        return ""
+    for prefix in (f"{marker}：", f"{marker}:"):
+        if summary.startswith(prefix):
+            return summary[len(prefix) :].strip()
+    return summary
+
+
 def task_time(record: FileRecord) -> str:
     return record.task_changed_at or record.first_seen_at or record.last_seen or ""
 
@@ -966,7 +976,13 @@ def build_plan(
     # is not a "new" file even though the state still has only its old path.
     # Consider every untracked current path here; exact one-to-one hashes keep
     # the automatic move decision limited to an unambiguous pure relocation.
-    move_destinations = current_paths - set(old_files)
+    # A path that remains in state only as missing is not a live identity. It
+    # can be the destination of a later pure move after an interrupted or
+    # previously incomplete sync, so keep it eligible for hash matching.
+    tracked_present_paths = {
+        rel for rel, record in old_files.items() if record.get("file_status") != "missing"
+    }
+    move_destinations = current_paths - tracked_present_paths
     detected_moves = detect_unique_moves(old_files, current_files, missing_files, move_destinations)
     for old_rel, new_rel in detected_moves.items():
         missing_files.discard(old_rel)
@@ -995,17 +1011,23 @@ def build_plan(
         )
         title = existing.title if existing else old_existing.title if old_existing else None
         status = summary_status(summary)
+        recovered_missing = status == "missing" or old_status == "missing"
+        if recovered_missing:
+            summary = remove_leading_marker(MISSING_MARKER, summary)
+            status = summary_status(summary)
         if rel in new_files:
             status = "todo"
             summary = TODO_MARKER
         elif old_rel:
-            status = old.get("summary_status", status)
+            if old_status != "missing":
+                status = old.get("summary_status", status)
         elif rel in changed_files:
             status = status if status in {"todo", "review"} else "review"
         elif existing:
-            status = summary_status(existing.summary)
+            status = summary_status(summary)
         elif old.get("summary_status"):
-            status = old["summary_status"]
+            if old_status != "missing":
+                status = old_status
 
         if status == "todo":
             summary = TODO_MARKER if summary_status(summary) != "done" else summary
@@ -2787,6 +2809,68 @@ def run_self_test() -> None:
         assert "old.md" not in normal_state["files"]
         assert normal_state["files"]["new.md"]["summary"] == "preserved normal summary"
         assert "[old](new.md)：preserved normal summary" in normal_index_path.read_text(encoding="utf-8")
+
+        stale_missing_root = root / "StaleMissingRecovery"
+        stale_missing_root.mkdir()
+        stale_missing_target = stale_missing_root / "destination.md"
+        stale_missing_target.write_text("preserved note\n", encoding="utf-8")
+        stale_missing_state_path = stale_missing_root / STATE_REL
+        stale_missing_current = collect_current_files(
+            stale_missing_root,
+            {"files": {}},
+            "",
+            include_gitignored=False,
+        )["destination.md"]
+        stale_missing_summary = add_marker(MISSING_MARKER, "preserved recovery summary")
+        write_json_atomic(
+            stale_missing_state_path,
+            {
+                "version": 1,
+                "files": {
+                    "old.md": FileRecord(
+                        rel="old.md",
+                        hash=stale_missing_current.hash,
+                        size=stale_missing_current.size,
+                        mtime_ns=stale_missing_current.mtime_ns,
+                        owner_index=INDEX_FILENAME,
+                        file_status="missing",
+                        summary_status="missing",
+                        summary=stale_missing_summary,
+                    ).to_json(),
+                    "destination.md": FileRecord(
+                        rel="destination.md",
+                        hash=stale_missing_current.hash,
+                        size=stale_missing_current.size,
+                        mtime_ns=stale_missing_current.mtime_ns,
+                        owner_index=INDEX_FILENAME,
+                        file_status="missing",
+                        summary_status="missing",
+                        summary=stale_missing_summary,
+                    ).to_json(),
+                },
+                "indexes": {},
+            },
+        )
+        stale_missing_index_path = stale_missing_root / INDEX_FILENAME
+        stale_missing_index_path.write_text(
+            "# StaleMissingRecovery\n\n"
+            f"{managed_block('children', '')}\n\n"
+            "## 笔记\n\n"
+            f"{managed_block('notes', '1. [destination](destination.md)：' + stale_missing_summary)}\n",
+            encoding="utf-8",
+        )
+        stale_missing_plan = build_plan(stale_missing_root, stale_missing_state_path, migrate=True)
+        assert stale_missing_plan.moved_files == {"old.md": "destination.md"}
+        assert not stale_missing_plan.missing_files
+        assert stale_missing_plan.files["destination.md"].summary_status == "done"
+        assert stale_missing_plan.files["destination.md"].summary == "preserved recovery summary"
+        write_plan(stale_missing_plan)
+        stale_missing_state = load_state(stale_missing_state_path)
+        assert "old.md" not in stale_missing_state["files"]
+        assert stale_missing_state["files"]["destination.md"]["summary_status"] == "done"
+        stale_missing_text = stale_missing_index_path.read_text(encoding="utf-8")
+        assert "INDEX_MISSING" not in stale_missing_text
+        assert "[destination](destination.md)：preserved recovery summary" in stale_missing_text
 
         task_order = root / "TaskOrder"
         task_order.mkdir()
