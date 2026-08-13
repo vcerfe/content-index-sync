@@ -3,6 +3,7 @@ export type FileStatus = "present" | "missing";
 export type TitleSource = "frontmatter" | "heading" | "filename" | "index-manual";
 export type SyncMode = "incremental" | "full" | "migration";
 export type ActivitySource = "observed" | "content_date" | "unknown";
+export type IndexSectionKey = "description" | "overview" | "important" | "recent" | "children" | "notes";
 
 export interface ContentIndexSettings {
   schemaVersion: 2;
@@ -22,6 +23,7 @@ export interface ContentIndexSettings {
   migrationCompleted: boolean;
   lastDeepMaintenanceAt: string | null;
   lastSuccessfulSyncAt: string | null;
+  lastMaintenanceTaskKey: string | null;
 }
 
 export interface ParsedMetadata {
@@ -85,15 +87,27 @@ export interface ChildEntry {
   lineNumber: number;
 }
 
+export interface ParsedIndexSection {
+  key: IndexSectionKey;
+  headingLine: string;
+  headingLabel: string;
+  body: string;
+  headingOffset: number;
+  bodyOffset: number;
+  endOffset: number;
+  lineNumber: number;
+}
+
 export interface ParsedIndex {
   path: string;
   text: string;
-  format: "v1" | "v2" | "unmanaged";
+  format: "v1" | "v2_marked" | "v2" | "unmanaged";
   description: string;
   noteEntries: IndexEntry[];
   childEntries: ChildEntry[];
+  sections: Partial<Record<IndexSectionKey, ParsedIndexSection>>;
   unmanagedContent: string[];
-  missingBlocks: string[];
+  sectionErrors: string[];
 }
 
 export interface IndexNode {
@@ -180,7 +194,7 @@ export interface ValidationResult {
   misplacedChildCoverage: string[];
   brokenNoteLinks: string[];
   brokenChildLinks: string[];
-  markerMissing: string[];
+  sectionErrors: string[];
   numberingErrors: string[];
   rootNavigationErrors: string[];
 }

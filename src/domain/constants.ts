@@ -1,5 +1,5 @@
 export const INDEX_FILENAME = "内容索引.md";
-export const BLOCK_PREFIX = "CONTENT-INDEX";
+export const LEGACY_BLOCK_PREFIX = "CONTENT-INDEX";
 
 export const TODO_MARKER = "INDEX_TODO";
 export const REVIEW_MARKER = "INDEX_REVIEW";
@@ -15,7 +15,7 @@ export const KNOWN_MARKERS = [
   PRIVATE_MARKER
 ] as const;
 
-export const MANAGED_BLOCKS = [
+export const INDEX_SECTION_KEYS = [
   "description",
   "overview",
   "important",
@@ -23,6 +23,15 @@ export const MANAGED_BLOCKS = [
   "children",
   "notes"
 ] as const;
+
+export const INDEX_SECTION_LABELS = {
+  description: "内容说明",
+  overview: "目录概览",
+  important: "重要内容",
+  recent: "最近新增或更新",
+  children: "子目录",
+  notes: "全部笔记"
+} as const;
 
 export const TECHNICAL_DIRECTORY_NAMES = new Set([
   ".git",

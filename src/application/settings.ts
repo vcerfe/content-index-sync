@@ -18,7 +18,8 @@ export const DEFAULT_SETTINGS: ContentIndexSettings = {
   fileOpenMode: "replace",
   migrationCompleted: false,
   lastDeepMaintenanceAt: null,
-  lastSuccessfulSyncAt: null
+  lastSuccessfulSyncAt: null,
+  lastMaintenanceTaskKey: null
 };
 
 interface LegacySettings {

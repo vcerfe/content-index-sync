@@ -1,11 +1,10 @@
-import { BLOCK_PREFIX, MANAGED_BLOCKS, TODO_MARKER } from "./constants";
-import type { ChildEntry, ContentIndexSettings, IndexNode, NoteRecord, ParsedIndex } from "./model";
-import { extractManagedBlock } from "./index-parser";
+import { INDEX_SECTION_KEYS, INDEX_SECTION_LABELS, TODO_MARKER } from "./constants";
+import type { ChildEntry, ContentIndexSettings, IndexNode, IndexSectionKey, NoteRecord, ParsedIndex } from "./model";
+import { normalizeIndexHeadingLabel } from "./index-parser";
 import {
   basename,
   indexPathForDirectory,
   isWithin,
-  markdownAnchor,
   parentPath,
   relativePath
 } from "./path-utils";
@@ -17,12 +16,6 @@ export interface RenderContext {
   settings: ContentIndexSettings;
   existing: ParsedIndex | null;
   existingChildEntries: ReadonlyMap<string, ChildEntry>;
-}
-
-function managedBlock(name: string, body: string): string {
-  const trimmed = body.trimEnd();
-  const content = trimmed ? `\n${trimmed}\n` : "\n";
-  return `<!-- ${BLOCK_PREFIX}:BEGIN ${name} -->${content}<!-- ${BLOCK_PREFIX}:END ${name} -->`;
 }
 
 function escapeTitle(title: string): string {
@@ -63,19 +56,18 @@ function descendantRecords(context: RenderContext): NoteRecord[] {
 
 function renderOverview(context: RenderContext): string {
   const { node } = context;
-  const childIndexCount = node.childIndexes.length;
-  return `本目录及后代共有 ${node.descendantNoteCount} 篇笔记；本页详细收录 ${node.ownedNotes.length} 篇，并连接 ${childIndexCount} 个下级内容索引。`;
+  return `本目录及后代共有 ${node.descendantNoteCount} 篇笔记；本页详细收录 ${node.ownedNotes.length} 篇，并连接 ${node.childIndexes.length} 个下级内容索引。`;
 }
 
 function renderImportant(context: RenderContext): string {
-  const records = context.node.ownedNotes
+  return context.node.ownedNotes
     .map((path) => context.records.get(path))
     .filter((record): record is NoteRecord => Boolean(record) && record?.fileStatus === "present" && ["S", "A"].includes(record.importance ?? ""))
-    .sort((left, right) => compareRecords(left, right, false));
-  return records.map((record) => {
-    const link = formatLink(relativePath(context.node.directoryPath, record.path));
-    return `- [${escapeTitle(record.title)}](${link})`;
-  }).join("\n");
+    .sort((left, right) => compareRecords(left, right, false))
+    .map((record) => {
+      const link = formatLink(relativePath(context.node.directoryPath, record.path));
+      return `- [${escapeTitle(record.title)}](${link})`;
+    }).join("\n");
 }
 
 function renderRecent(context: RenderContext): string {
@@ -91,18 +83,22 @@ function renderRecent(context: RenderContext): string {
 
 function renderChildren(context: RenderContext): string {
   const lines: string[] = [];
+  const descendants = descendantRecords(context);
   for (const directoryPath of context.node.directContentDirectories) {
     const childIndexPath = indexPathForDirectory(directoryPath);
     const childNode = context.allNodes.get(childIndexPath);
     const existing = context.existingChildEntries.get(directoryPath);
-    const title = existing?.title || titleForDirectory(directoryPath);
+    const generatedTitle = titleForDirectory(directoryPath);
+    const title = childNode ? existing?.title || generatedTitle : generatedTitle;
     const summary = existing?.summary || TODO_MARKER;
     const count = childNode?.descendantNoteCount
-      ?? descendantRecords(context).filter((record) => isWithin(record.path, directoryPath)).length;
-    const link = childNode
-      ? formatLink(relativePath(context.node.directoryPath, childIndexPath))
-      : `#${markdownAnchor(titleForDirectory(directoryPath))}`;
-    lines.push(`- [${escapeTitle(title)}](${link})（${count} 篇）：${summary} <!-- ${BLOCK_PREFIX}:DIR ${encodeURIComponent(directoryPath)} -->`);
+      ?? descendants.filter((record) => isWithin(record.path, directoryPath)).length;
+    if (childNode) {
+      const link = formatLink(relativePath(context.node.directoryPath, childIndexPath));
+      lines.push(`- [${escapeTitle(title)}](${link})（${count} 篇）：${summary}`);
+    } else {
+      lines.push(`- **${title}**（本页收录，${count} 篇）：${summary}`);
+    }
   }
   return lines.join("\n");
 }
@@ -110,6 +106,18 @@ function renderChildren(context: RenderContext): string {
 function renderRecordLine(number: number, context: RenderContext, record: NoteRecord): string {
   const link = formatLink(relativePath(context.node.directoryPath, record.path));
   return `${number}. [${escapeTitle(record.title)}](${link})：${record.summary}`;
+}
+
+function existingNestedHeading(context: RenderContext, level: 3 | 4, label: string): string {
+  const body = context.existing?.sections.notes?.body;
+  if (body) {
+    for (const line of body.split(/\r?\n/u)) {
+      const heading = line.match(/^\s{0,3}(#{3,4})[\t ]+(.+?)\s*$/u);
+      if (heading?.[1]?.length !== level || heading[2] === undefined) continue;
+      if (normalizeIndexHeadingLabel(heading[2]) === label) return line;
+    }
+  }
+  return `${"#".repeat(level)} ${label}`;
 }
 
 function renderNotes(context: RenderContext): string {
@@ -144,78 +152,71 @@ function renderNotes(context: RenderContext): string {
     }
   };
   if (direct.length > 0) {
-    if (branchGroups.size > 0) lines.push("### 本目录", "");
+    if (branchGroups.size > 0) lines.push(existingNestedHeading(context, 3, "本目录"), "");
     appendRecords(direct);
   }
   for (const [branch, subgroups] of [...branchGroups].sort(([left], [right]) => left.localeCompare(right, "zh-CN", { numeric: true }))) {
     if (lines.length > 0) lines.push("");
-    lines.push(`### ${branch}`, "");
+    lines.push(existingNestedHeading(context, 3, branch), "");
     const branchDirect = subgroups.get("") ?? [];
     if (branchDirect.length > 0) appendRecords(branchDirect);
     for (const [subgroup, items] of [...subgroups].filter(([key]) => key).sort(([left], [right]) => left.localeCompare(right, "zh-CN", { numeric: true }))) {
       if (lines.at(-1) !== "") lines.push("");
-      lines.push(`#### ${branch} / ${subgroup}`, "");
+      const label = `${branch} / ${subgroup}`;
+      lines.push(existingNestedHeading(context, 4, label), "");
       appendRecords(items);
     }
   }
   return lines.join("\n");
 }
 
-function canonicalIndex(context: RenderContext): string {
-  const title = context.node.directoryPath ? `${titleForDirectory(context.node.directoryPath)} 内容索引` : "仓库内容索引";
-  const description = context.existing?.description || TODO_MARKER;
-  return [
-    `# ${title}`,
-    "",
-    "## 内容说明",
-    "",
-    managedBlock("description", description),
-    "",
-    "## 目录概览",
-    "",
-    managedBlock("overview", renderOverview(context)),
-    "",
-    "## 重要内容",
-    "",
-    managedBlock("important", renderImportant(context)),
-    "",
-    "## 最近新增或更新",
-    "",
-    managedBlock("recent", renderRecent(context)),
-    "",
-    "## 子目录",
-    "",
-    managedBlock("children", renderChildren(context)),
-    "",
-    "## 全部笔记",
-    "",
-    managedBlock("notes", renderNotes(context)),
-    ""
-  ].join("\n");
+function renderedBodies(context: RenderContext): Record<IndexSectionKey, string> {
+  return {
+    description: context.existing?.description || TODO_MARKER,
+    overview: renderOverview(context),
+    important: renderImportant(context),
+    recent: renderRecent(context),
+    children: renderChildren(context),
+    notes: renderNotes(context)
+  };
 }
 
-function replaceManagedBlock(text: string, name: string, body: string): string {
-  const begin = `<!-- ${BLOCK_PREFIX}:BEGIN ${name} -->`;
-  const end = `<!-- ${BLOCK_PREFIX}:END ${name} -->`;
-  const start = text.indexOf(begin);
-  const finish = text.indexOf(end, start + begin.length);
-  if (start === -1 || finish === -1) return text;
-  return `${text.slice(0, start)}${managedBlock(name, body)}${text.slice(finish + end.length)}`;
+function canonicalIndex(context: RenderContext): string {
+  const title = context.node.directoryPath ? `${titleForDirectory(context.node.directoryPath)} 内容索引` : "仓库内容索引";
+  const bodies = renderedBodies(context);
+  const lines = [`# ${title}`, ""];
+  for (const key of INDEX_SECTION_KEYS) {
+    lines.push(`## ${INDEX_SECTION_LABELS[key]}`, "");
+    if (bodies[key]) lines.push(bodies[key], "");
+  }
+  return `${lines.join("\n").trimEnd()}\n`;
+}
+
+function sectionReplacement(body: string, isLast: boolean): string {
+  const trimmed = body.trimEnd();
+  if (!trimmed) return "\n";
+  return `\n${trimmed}${isLast ? "\n" : "\n\n"}`;
+}
+
+function updateHeadingSections(context: RenderContext): string {
+  const existing = context.existing;
+  if (!existing) return canonicalIndex(context);
+  const bodies = renderedBodies(context);
+  let text = existing.text;
+  const ordered = INDEX_SECTION_KEYS
+    .map((key) => existing.sections[key])
+    .filter((section): section is NonNullable<typeof section> => Boolean(section))
+    .sort((left, right) => right.bodyOffset - left.bodyOffset);
+  for (const section of ordered) {
+    const isLast = section.endOffset === existing.text.length;
+    text = `${text.slice(0, section.bodyOffset)}${sectionReplacement(bodies[section.key], isLast)}${text.slice(section.endOffset)}`;
+  }
+  return text.endsWith("\n") ? text : `${text}\n`;
 }
 
 export function renderIndex(context: RenderContext): string {
-  if (context.existing?.format !== "v2" || context.existing.missingBlocks.length > 0) return canonicalIndex(context);
-  const bodies = new Map<string, string>([
-    ["description", extractManagedBlock(context.existing.text, "description")?.trim() || TODO_MARKER],
-    ["overview", renderOverview(context)],
-    ["important", renderImportant(context)],
-    ["recent", renderRecent(context)],
-    ["children", renderChildren(context)],
-    ["notes", renderNotes(context)]
-  ]);
-  let text = context.existing.text;
-  for (const name of MANAGED_BLOCKS) text = replaceManagedBlock(text, name, bodies.get(name) ?? "");
-  return text.endsWith("\n") ? text : `${text}\n`;
+  if (context.existing?.format !== "v2" || context.existing.sectionErrors.length > 0) return canonicalIndex(context);
+  return updateHeadingSections(context);
 }
 
 export function childEntryMap(parsedIndexes: Iterable<ParsedIndex>): Map<string, ChildEntry> {

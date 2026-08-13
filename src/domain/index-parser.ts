@@ -1,5 +1,19 @@
-import { BLOCK_PREFIX, INDEX_FILENAME, KNOWN_MARKERS, MANAGED_BLOCKS, TODO_MARKER } from "./constants";
-import type { ChildEntry, IndexEntry, ParsedIndex, SummaryStatus } from "./model";
+import {
+  INDEX_FILENAME,
+  INDEX_SECTION_KEYS,
+  INDEX_SECTION_LABELS,
+  KNOWN_MARKERS,
+  LEGACY_BLOCK_PREFIX,
+  TODO_MARKER
+} from "./constants";
+import type {
+  ChildEntry,
+  IndexEntry,
+  IndexSectionKey,
+  ParsedIndex,
+  ParsedIndexSection,
+  SummaryStatus
+} from "./model";
 import {
   directoryForIndexPath,
   normalizeVaultPath,
@@ -7,14 +21,31 @@ import {
 } from "./path-utils";
 
 const NOTE_ENTRY = /^(?<number>\d+)\.\s+\[(?<title>.*?)\]\((?<link><[^>]*>|(?:\\\)|[^)])*)\)\s*[：:]\s*(?<summary>.*)$/u;
-const CHILD_ENTRY = /^[-*+]\s+\[(?<title>.*?)\]\((?<link><[^>]*>|(?:\\\)|[^)])*)\)(?<meta>\s*[（(][^：:\n]*[）)])?\s*[：:]\s*(?<summary>.*?)(?:\s*<!--\s*CONTENT-INDEX:DIR\s+(?<directory>.*?)\s*-->)?$/u;
+const LINKED_CHILD_ENTRY = /^[-*+]\s+\[(?<title>.*?)\]\((?<link><[^>]*>|(?:\\\)|[^)])*)\)(?<meta>\s*[（(][^：:\n]*[）)])?\s*[：:]\s*(?<summary>.*?)(?:\s*<!--\s*CONTENT-INDEX:DIR\s+(?<directory>.*?)\s*-->)?$/u;
+const LOCAL_CHILD_ENTRY = /^[-*+]\s+\*\*(?<title>.*?)\*\*(?<meta>\s*[（(][^：:\n]*[）)])?\s*[：:]\s*(?<summary>.*)$/u;
+const NUMBERED_HEADING_PREFIX = /^(?:(?:\d+|[A-Z]|[IVXLCDM]+)\.)*(?:\d+|[A-Z]|[IVXLCDM]+)(?:\s*[)—:.-])?\s+/u;
+
+const SECTION_ALIASES = new Map<string, IndexSectionKey>([
+  ...Object.entries(INDEX_SECTION_LABELS).map(([key, label]) => [label, key as IndexSectionKey] as const),
+  ["子文件夹", "children"],
+  ["笔记", "notes"]
+]);
+
+interface HeadingToken {
+  level: number;
+  rawLine: string;
+  label: string;
+  offset: number;
+  bodyOffset: number;
+  lineNumber: number;
+}
 
 function beginMarker(name: string): string {
-  return `<!-- ${BLOCK_PREFIX}:BEGIN ${name} -->`;
+  return `<!-- ${LEGACY_BLOCK_PREFIX}:BEGIN ${name} -->`;
 }
 
 function endMarker(name: string): string {
-  return `<!-- ${BLOCK_PREFIX}:END ${name} -->`;
+  return `<!-- ${LEGACY_BLOCK_PREFIX}:END ${name} -->`;
 }
 
 function legacyBeginMarker(name: string): string {
@@ -36,9 +67,17 @@ export function extractManagedBlock(text: string, name: string, legacy = false):
   return text.slice(bodyStart, finish).replace(/^\r?\n/u, "").replace(/\r?\n$/u, "");
 }
 
+function safeDecode(value: string): string {
+  try {
+    return decodeURIComponent(value);
+  } catch {
+    return value;
+  }
+}
+
 function unwrapLink(link: string): string {
   const unwrapped = link.startsWith("<") && link.endsWith(">") ? link.slice(1, -1) : link;
-  return decodeURIComponent(unwrapped.replaceAll("\\)", ")"));
+  return safeDecode(unwrapped.replaceAll("\\)", ")"));
 }
 
 export function resolveIndexLink(indexPath: string, link: string): string | null {
@@ -58,7 +97,85 @@ export function resolveIndexLink(indexPath: string, link: string): string | null
   return normalizeVaultPath(parts.join("/"));
 }
 
-function parseNoteEntries(indexPath: string, block: string): IndexEntry[] {
+export function normalizeIndexHeadingLabel(value: string): string {
+  let label = value.trim().replace(/\s+#+\s*$/u, "").replace(/\s+\^[\w-]+$/u, "").trim();
+  const withoutNumber = label.replace(NUMBERED_HEADING_PREFIX, "").trim();
+  if (SECTION_ALIASES.has(withoutNumber)) label = withoutNumber;
+  return label;
+}
+
+function scanHeadings(text: string): HeadingToken[] {
+  const headings: HeadingToken[] = [];
+  let fence: "`" | "~" | null = null;
+  let lineNumber = 0;
+  for (const match of text.matchAll(/[^\r\n]*(?:\r\n|\n|$)/gu)) {
+    const fullLine = match[0];
+    if (!fullLine) break;
+    lineNumber += 1;
+    const rawLine = fullLine.replace(/\r?\n$/u, "");
+    const fenceMatch = rawLine.match(/^\s{0,3}(`{3,}|~{3,})/u);
+    if (fenceMatch?.[1]) {
+      const character = fenceMatch[1][0] as "`" | "~";
+      if (fence === character) fence = null;
+      else if (fence === null) fence = character;
+      continue;
+    }
+    if (fence !== null) continue;
+    const heading = rawLine.match(/^\s{0,3}(#{1,6})[\t ]+(.+?)\s*$/u);
+    if (!heading?.[1] || heading[2] === undefined) continue;
+    const offset = match.index ?? 0;
+    headings.push({
+      level: heading[1].length,
+      rawLine,
+      label: normalizeIndexHeadingLabel(heading[2]),
+      offset,
+      bodyOffset: offset + fullLine.length,
+      lineNumber
+    });
+  }
+  return headings;
+}
+
+function parseHeadingSections(text: string): {
+  sections: Partial<Record<IndexSectionKey, ParsedIndexSection>>;
+  sectionErrors: string[];
+  headings: HeadingToken[];
+} {
+  const headings = scanHeadings(text);
+  const candidates = headings
+    .map((heading, index) => ({ heading, index, key: heading.level === 2 ? SECTION_ALIASES.get(heading.label) : undefined }))
+    .filter((candidate): candidate is { heading: HeadingToken; index: number; key: IndexSectionKey } => Boolean(candidate.key));
+  const counts = new Map<IndexSectionKey, number>();
+  const sections: Partial<Record<IndexSectionKey, ParsedIndexSection>> = {};
+  for (const candidate of candidates) {
+    counts.set(candidate.key, (counts.get(candidate.key) ?? 0) + 1);
+    if (sections[candidate.key]) continue;
+    const nextBoundary = headings.slice(candidate.index + 1).find((heading) => heading.level <= 2);
+    const endOffset = nextBoundary?.offset ?? text.length;
+    sections[candidate.key] = {
+      key: candidate.key,
+      headingLine: candidate.heading.rawLine,
+      headingLabel: candidate.heading.label,
+      body: text.slice(candidate.heading.bodyOffset, endOffset).trim(),
+      headingOffset: candidate.heading.offset,
+      bodyOffset: candidate.heading.bodyOffset,
+      endOffset,
+      lineNumber: candidate.heading.lineNumber
+    };
+  }
+  const sectionErrors: string[] = [];
+  for (const key of INDEX_SECTION_KEYS) {
+    const count = counts.get(key) ?? 0;
+    if (count === 0) sectionErrors.push(`missing:${key}`);
+    if (count > 1) sectionErrors.push(`duplicate:${key}`);
+  }
+  const observedOrder = candidates.filter((candidate) => counts.get(candidate.key) === 1).map((candidate) => candidate.key);
+  const expectedOrder = INDEX_SECTION_KEYS.filter((key) => counts.get(key) === 1);
+  if (JSON.stringify(observedOrder) !== JSON.stringify(expectedOrder)) sectionErrors.push("invalid:section_order");
+  return { sections, sectionErrors, headings };
+}
+
+function parseNoteEntries(indexPath: string, block: string, baseLine = 0): IndexEntry[] {
   const entries: IndexEntry[] = [];
   for (const [offset, line] of block.split(/\r?\n/u).entries()) {
     const match = line.trim().match(NOTE_ENTRY);
@@ -71,45 +188,64 @@ function parseNoteEntries(indexPath: string, block: string): IndexEntry[] {
       targetPath,
       title: title.replaceAll("\\[", "[").replaceAll("\\]", "]"),
       summary: summary.trim(),
-      lineNumber: offset + 1,
+      lineNumber: baseLine + offset + 1,
       displayedNumber: Number(number)
     });
   }
   return entries;
 }
 
-function parseChildEntries(indexPath: string, block: string): ChildEntry[] {
+function inferredLocalDirectory(indexPath: string, title: string): string {
+  return normalizeVaultPath([directoryForIndexPath(indexPath), title].filter(Boolean).join("/"));
+}
+
+function parseChildEntries(indexPath: string, block: string, baseLine = 0): ChildEntry[] {
   const entries: ChildEntry[] = [];
   for (const [offset, line] of block.split(/\r?\n/u).entries()) {
-    const match = line.trim().match(CHILD_ENTRY);
-    if (!match?.groups) continue;
-    const { link = "", title = "", summary = "" } = match.groups;
-    const resolved = resolveIndexLink(indexPath, link);
-    const targetIndexPath = resolved?.endsWith(`/${INDEX_FILENAME}`) || resolved === INDEX_FILENAME ? resolved : null;
-    const encodedDirectory = match.groups.directory?.trim();
-    const directoryPath = encodedDirectory
-      ? normalizeVaultPath(decodeURIComponent(encodedDirectory))
-      : targetIndexPath
-        ? directoryForIndexPath(targetIndexPath)
-        : resolved
-          ? parentPath(resolved)
-          : "";
+    const trimmed = line.trim();
+    const linked = trimmed.match(LINKED_CHILD_ENTRY);
+    if (linked?.groups) {
+      const { link = "", title = "", summary = "" } = linked.groups;
+      const resolved = resolveIndexLink(indexPath, link);
+      const targetIndexPath = resolved?.endsWith(`/${INDEX_FILENAME}`) || resolved === INDEX_FILENAME ? resolved : null;
+      const encodedDirectory = linked.groups.directory?.trim();
+      const directoryPath = encodedDirectory
+        ? normalizeVaultPath(safeDecode(encodedDirectory))
+        : targetIndexPath
+          ? directoryForIndexPath(targetIndexPath)
+          : resolved
+            ? parentPath(resolved)
+            : inferredLocalDirectory(indexPath, title);
+      entries.push({
+        indexPath,
+        directoryPath,
+        targetIndexPath,
+        title,
+        summary: summary.trim(),
+        linkMeta: linked.groups.meta?.trim() ?? "",
+        lineNumber: baseLine + offset + 1
+      });
+      continue;
+    }
+    const local = trimmed.match(LOCAL_CHILD_ENTRY);
+    if (!local?.groups) continue;
+    const { title = "", summary = "" } = local.groups;
     entries.push({
       indexPath,
-      directoryPath,
-      targetIndexPath,
+      directoryPath: inferredLocalDirectory(indexPath, title),
+      targetIndexPath: null,
       title,
       summary: summary.trim(),
-      linkMeta: match.groups.meta?.trim() ?? "",
-      lineNumber: offset + 1
+      linkMeta: local.groups.meta?.trim() ?? "",
+      lineNumber: baseLine + offset + 1
     });
   }
   return entries;
 }
 
-function stripManagedAndDefaultStructure(text: string): string[] {
+function stripLegacyManagedStructure(text: string): string[] {
   let remaining = text;
-  for (const name of MANAGED_BLOCKS) {
+  for (const name of INDEX_SECTION_KEYS) {
     for (const legacy of [false, true]) {
       const begin = legacy ? legacyBeginMarker(name) : beginMarker(name);
       const end = legacy ? legacyEndMarker(name) : endMarker(name);
@@ -120,40 +256,68 @@ function stripManagedAndDefaultStructure(text: string): string[] {
       remaining = `${remaining.slice(0, start)}${remaining.slice(finish + end.length)}`;
     }
   }
-  const defaultHeadings = new Set([
-    "## 内容说明",
-    "## 目录概览",
-    "## 重要内容",
-    "## 最近新增或更新",
-    "## 子目录",
-    "## 子文件夹",
-    "## 笔记",
-    "## 全部笔记"
-  ]);
   return remaining.split(/\r?\n/u).map((line) => line.trim()).filter((line) => {
-    if (!line || line.startsWith("# ") || defaultHeadings.has(line) || line === TODO_MARKER) return false;
-    return true;
+    if (!line || line === TODO_MARKER) return false;
+    const heading = line.match(/^#{1,6}\s+(.+?)\s*$/u);
+    if (!heading?.[1]) return true;
+    if (line.startsWith("# ")) return false;
+    return !SECTION_ALIASES.has(normalizeIndexHeadingLabel(heading[1]));
   });
 }
 
+function unmanagedHeadingContent(text: string, sections: Partial<Record<IndexSectionKey, ParsedIndexSection>>, headings: HeadingToken[]): string[] {
+  const spans = Object.values(sections).map((section) => [section.headingOffset, section.endOffset] as const);
+  const result: string[] = [];
+  for (const match of text.matchAll(/[^\r\n]*(?:\r\n|\n|$)/gu)) {
+    const fullLine = match[0];
+    if (!fullLine) break;
+    const offset = match.index ?? 0;
+    if (spans.some(([start, end]) => offset >= start && offset < end)) continue;
+    const line = fullLine.trim();
+    if (!line) continue;
+    const heading = headings.find((candidate) => candidate.offset === offset);
+    if (heading?.level === 1) continue;
+    result.push(line);
+  }
+  return result;
+}
+
 export function parseIndex(path: string, text: string): ParsedIndex {
-  const v2Notes = extractManagedBlock(text, "notes");
-  const v1Notes = extractManagedBlock(text, "notes", true);
-  const v2Children = extractManagedBlock(text, "children");
-  const v1Children = extractManagedBlock(text, "children", true);
-  const format: ParsedIndex["format"] = v2Notes !== null ? "v2" : v1Notes !== null ? "v1" : "unmanaged";
-  const missingBlocks = format === "v2"
-    ? MANAGED_BLOCKS.filter((name) => extractManagedBlock(text, name) === null)
-    : [];
+  const headingData = parseHeadingSections(text);
+  const markedV2 = text.includes(`<!-- ${LEGACY_BLOCK_PREFIX}:BEGIN`);
+  const markedV1 = text.includes("<!-- INDEX:BEGIN");
+  const format: ParsedIndex["format"] = markedV2
+    ? "v2_marked"
+    : markedV1
+      ? "v1"
+      : Object.keys(headingData.sections).length > 0
+        ? "v2"
+        : "unmanaged";
+  const notesSection = headingData.sections.notes;
+  const childrenSection = headingData.sections.children;
+  const markedNotes = extractManagedBlock(text, "notes");
+  const legacyNotes = extractManagedBlock(text, "notes", true);
+  const markedChildren = extractManagedBlock(text, "children");
+  const legacyChildren = extractManagedBlock(text, "children", true);
+  const sectionErrors = format === "v2"
+    ? headingData.sectionErrors
+    : format === "v2_marked"
+      ? INDEX_SECTION_KEYS.filter((name) => extractManagedBlock(text, name) === null).map((name) => `missing:${name}`)
+      : [];
   return {
     path,
     text,
     format,
-    description: extractManagedBlock(text, "description")?.trim() || TODO_MARKER,
-    noteEntries: parseNoteEntries(path, v2Notes ?? v1Notes ?? text),
-    childEntries: parseChildEntries(path, v2Children ?? v1Children ?? ""),
-    unmanagedContent: stripManagedAndDefaultStructure(text),
-    missingBlocks: [...missingBlocks]
+    description: format === "v2"
+      ? notesSection && headingData.sections.description?.body.trim() || TODO_MARKER
+      : extractManagedBlock(text, "description")?.trim() || TODO_MARKER,
+    noteEntries: parseNoteEntries(path, markedNotes ?? legacyNotes ?? notesSection?.body ?? text, notesSection?.lineNumber ?? 0),
+    childEntries: parseChildEntries(path, markedChildren ?? legacyChildren ?? childrenSection?.body ?? "", childrenSection?.lineNumber ?? 0),
+    sections: headingData.sections,
+    unmanagedContent: format === "v2"
+      ? unmanagedHeadingContent(text, headingData.sections, headingData.headings)
+      : stripLegacyManagedStructure(text),
+    sectionErrors: [...sectionErrors]
   };
 }
 
