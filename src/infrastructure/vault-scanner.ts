@@ -1,9 +1,11 @@
+import { promises as fs } from "node:fs";
+import path from "node:path";
 import ignore, { type Ignore } from "ignore";
-import type { App, TFile } from "obsidian";
+import { FileSystemAdapter, type App } from "obsidian";
 import { INDEX_FILENAME } from "../domain/constants";
 import type { ContentIndexSettings, NoteRecord, RuntimeState, ScannedNote } from "../domain/model";
 import { indexFieldsHash, parseMetadata, semanticText, sha256 } from "../domain/metadata";
-import { isWithin, normalizeVaultPath, shouldSkipPath } from "../domain/path-utils";
+import { basename, isWithin, normalizeVaultPath, shouldSkipPath } from "../domain/path-utils";
 
 export interface ScanOptions {
   deep: boolean;
@@ -17,30 +19,60 @@ export interface VaultSnapshot {
 }
 
 export class VaultScanner {
-  constructor(private readonly app: App) {}
+  private readonly vaultPath: string;
+
+  constructor(private readonly app: App) {
+    if (!(app.vault.adapter instanceof FileSystemAdapter)) {
+      throw new Error("Content Index Sync 2.0 requires Obsidian's desktop file-system adapter.");
+    }
+    this.vaultPath = app.vault.adapter.getBasePath();
+  }
+
+  private absolutePath(relativePath: string): string {
+    const target = path.resolve(this.vaultPath, ...normalizeVaultPath(relativePath).split("/"));
+    const relative = path.relative(this.vaultPath, target);
+    if (relative.startsWith("..") || path.isAbsolute(relative)) throw new Error(`Path escapes vault root: ${relativePath}`);
+    return target;
+  }
+
+  private async walk(directory = this.vaultPath): Promise<string[]> {
+    const files: string[] = [];
+    const entries = await fs.readdir(directory, { withFileTypes: true });
+    for (const entry of entries.sort((left, right) => left.name.localeCompare(right.name))) {
+      const fullPath = path.join(directory, entry.name);
+      const relativePath = normalizeVaultPath(path.relative(this.vaultPath, fullPath));
+      if (entry.isSymbolicLink() || shouldSkipPath(relativePath)) continue;
+      if (entry.isDirectory()) files.push(...await this.walk(fullPath));
+      else if (entry.isFile()) files.push(relativePath);
+    }
+    return files;
+  }
 
   private async ignoreMatcher(): Promise<Ignore> {
     const matcher = ignore();
-    const file = this.app.vault.getFileByPath(".gitignore");
-    if (file) matcher.add(await this.app.vault.cachedRead(file));
+    try {
+      matcher.add(await fs.readFile(path.join(this.vaultPath, ".gitignore"), "utf8"));
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+    }
     return matcher;
   }
 
-  private included(path: string, settings: ContentIndexSettings, matcher: Ignore): boolean {
-    const normalized = normalizeVaultPath(path);
-    if (!normalized || shouldSkipPath(normalized)) return false;
+  private included(relativePath: string, settings: ContentIndexSettings, matcher: Ignore): boolean {
+    const normalized = normalizeVaultPath(relativePath);
+    if (!normalized.toLowerCase().endsWith(".md") || shouldSkipPath(normalized)) return false;
     if (settings.excludedFolders.some((folder) => isWithin(normalized, folder))) return false;
     return !matcher.ignores(normalized);
   }
 
-  private cachedScannedNote(file: TFile, record: NoteRecord): ScannedNote {
+  private cachedScannedNote(relativePath: string, size: number, mtime: number, record: NoteRecord): ScannedNote {
     return {
-      path: file.path,
+      path: relativePath,
       rawHash: record.rawHash,
       semanticHash: record.semanticHash,
       indexFieldsHash: record.indexFieldsHash,
-      size: file.stat.size,
-      mtime: file.stat.mtime,
+      size,
+      mtime,
       automaticTitle: record.title,
       automaticTitleSource: record.titleSource === "index-manual" ? "filename" : record.titleSource,
       importance: record.importance,
@@ -58,36 +90,42 @@ export class VaultScanner {
     const matcher = await this.ignoreMatcher();
     const notes: ScannedNote[] = [];
     const indexes = new Map<string, string>();
+    const sourceTexts = new Map<string, string>();
     const previous = previousState?.notes ?? {};
-    const files = this.app.vault.getMarkdownFiles().sort((left, right) => left.path.localeCompare(right.path));
-    for (const file of files) {
-      if (file.name === INDEX_FILENAME) {
-        if (this.included(file.path, settings, matcher)) indexes.set(file.path, await this.app.vault.read(file));
+    for (const relativePath of await this.walk()) {
+      if (!this.included(relativePath, settings, matcher)) continue;
+      const absolutePath = this.absolutePath(relativePath);
+      if (basename(relativePath) === INDEX_FILENAME) {
+        indexes.set(relativePath, await fs.readFile(absolutePath, "utf8"));
         continue;
       }
-      if (!this.included(file.path, settings, matcher)) continue;
-      const old = previous[file.path];
-      const forced = options.forcePaths?.has(file.path) ?? false;
-      if (!options.deep && !forced && old && old.fileStatus === "present" && old.size === file.stat.size && old.mtime === file.stat.mtime) {
-        notes.push(this.cachedScannedNote(file, old));
+      const stat = await fs.stat(absolutePath);
+      const old = previous[relativePath];
+      const forced = options.forcePaths?.has(relativePath) ?? false;
+      if (!options.deep && !forced && old && old.fileStatus === "present" && old.size === stat.size && old.mtime === stat.mtimeMs) {
+        notes.push(this.cachedScannedNote(relativePath, stat.size, stat.mtimeMs, old));
         continue;
       }
-      const text = await this.app.vault.read(file);
-      const metadata = parseMetadata(file.path, text);
+      const text = await fs.readFile(absolutePath, "utf8");
+      sourceTexts.set(relativePath, text);
+      const metadata = parseMetadata(relativePath, text);
       notes.push({
-        path: file.path,
+        path: relativePath,
         rawHash: sha256(text),
         semanticHash: sha256(semanticText(text)),
         indexFieldsHash: indexFieldsHash(metadata),
-        size: file.stat.size,
-        mtime: file.stat.mtime,
+        size: stat.size,
+        mtime: stat.mtimeMs,
         ...metadata
       });
     }
-    return { notes, indexes, externalIndexReferences: this.externalIndexReferences(indexes) };
+    const externalIndexReferences = options.deep
+      ? this.externalIndexReferencesFromText(indexes, sourceTexts)
+      : this.externalIndexReferencesFromCache(indexes);
+    return { notes, indexes, externalIndexReferences };
   }
 
-  private externalIndexReferences(indexes: ReadonlyMap<string, string>): Map<string, string[]> {
+  private externalIndexReferencesFromCache(indexes: ReadonlyMap<string, string>): Map<string, string[]> {
     const references = new Map<string, string[]>();
     const indexPaths = new Set(indexes.keys());
     for (const [source, destinations] of Object.entries(this.app.metadataCache.resolvedLinks)) {
@@ -97,6 +135,24 @@ export class VaultScanner {
         const sources = references.get(destination) ?? [];
         sources.push(source);
         references.set(destination, sources);
+      }
+    }
+    return references;
+  }
+
+  private externalIndexReferencesFromText(
+    indexes: ReadonlyMap<string, string>,
+    sourceTexts: ReadonlyMap<string, string>
+  ): Map<string, string[]> {
+    const references = new Map<string, string[]>();
+    for (const [sourcePath, text] of sourceTexts) {
+      if (!text.includes(INDEX_FILENAME)) continue;
+      for (const indexPath of indexes.keys()) {
+        const directoryName = basename(path.posix.dirname(indexPath));
+        if (!text.includes(indexPath) && !text.includes(`${directoryName}/${INDEX_FILENAME}`) && !text.includes(`[[${indexPath}`)) continue;
+        const sources = references.get(indexPath) ?? [];
+        sources.push(sourcePath);
+        references.set(indexPath, sources);
       }
     }
     return references;
