@@ -9,7 +9,8 @@
     "check": "tsc --noEmit",
     "test": "node --import tsx --test tests/**/*.test.ts",
     "lint": "eslint src tests",
-    "build:cli": "node esbuild.cli.config.mjs"
+    "build:cli": "node esbuild.cli.config.mjs",
+    "verify": "npm run lint && npm run check && npm test && npm run build && npm run build:cli"
   },
   "dependencies": {
     "ignore": "^7.0.5"

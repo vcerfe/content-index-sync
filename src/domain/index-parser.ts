@@ -126,6 +126,7 @@ function stripManagedAndDefaultStructure(text: string): string[] {
     "## 重要内容",
     "## 最近新增或更新",
     "## 子目录",
+    "## 子文件夹",
     "## 笔记",
     "## 全部笔记"
   ]);

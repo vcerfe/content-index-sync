@@ -31,12 +31,18 @@ function record(path: string, title: string, summary: string, importance: string
 }
 
 test("v1 entries with angle links and summaries are parsed", () => {
-  const text = `# A 内容索引\n\n<!-- INDEX:BEGIN children -->\n- [Child](Child/内容索引.md)（2 篇）：子目录说明\n<!-- INDEX:END children -->\n\n<!-- INDEX:BEGIN notes -->\n1. [Old](<A note.md>)：人工摘要\n<!-- INDEX:END notes -->\n`;
+  const text = `# A 内容索引\n\nINDEX_TODO\n\n## 子文件夹\n\n<!-- INDEX:BEGIN children -->\n- [Child](Child/内容索引.md)（2 篇）：子目录说明\n<!-- INDEX:END children -->\n\n## 笔记\n\n<!-- INDEX:BEGIN notes -->\n1. [Old](<A note.md>)：人工摘要\n<!-- INDEX:END notes -->\n`;
   const parsed = parseIndex("A/内容索引.md", text);
   assert.equal(parsed.format, "v1");
   assert.equal(parsed.noteEntries[0]?.targetPath, "A/A note.md");
   assert.equal(parsed.noteEntries[0]?.summary, "人工摘要");
   assert.equal(parsed.childEntries[0]?.directoryPath, "A/Child");
+  assert.deepEqual(parsed.unmanagedContent, []);
+});
+
+test("content outside legacy managed structure is identified as user content", () => {
+  const text = `# A 内容索引\n\nINDEX_TODO\n\n我的人工说明\n\n## 子文件夹\n\n<!-- INDEX:BEGIN children -->\n<!-- INDEX:END children -->\n\n## 笔记\n\n<!-- INDEX:BEGIN notes -->\n<!-- INDEX:END notes -->\n`;
+  assert.deepEqual(parseIndex("A/内容索引.md", text).unmanagedContent, ["我的人工说明"]);
 });
 
 test("v2 renderer keeps continuous numbering and separates shortcut links", () => {

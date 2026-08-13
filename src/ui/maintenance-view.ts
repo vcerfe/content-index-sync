@@ -72,7 +72,8 @@ export class MaintenanceView extends ItemView {
       moved: "移动待确认",
       private: "私密占位",
       overlong: "长索引",
-      blocked_delete: "结构冲突"
+      blocked_delete: "删除受阻",
+      blocked_change: "改写受阻"
     };
     for (const [statusName, tasks] of groups) {
       const details = content.createEl("details", { cls: "content-index-sync-index-group" });

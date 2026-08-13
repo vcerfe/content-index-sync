@@ -347,6 +347,7 @@ export function buildSyncPlan(input: BuildPlanInput): SyncPlan {
     generatedAt: input.now,
     notes: Object.fromEntries([...records].sort(([left], [right]) => left.localeCompare(right)))
   };
+  const unresolvedMissingFiles = [...missingCandidates].filter((path) => !confirmedDeleted.has(path)).sort();
   return {
     mode: input.mode,
     generatedAt: input.now,
@@ -360,7 +361,7 @@ export function buildSyncPlan(input: BuildPlanInput): SyncPlan {
     movedFiles,
     newFiles: newFiles.sort(),
     changedFiles: changedFiles.sort(),
-    missingFiles: [...missingCandidates].sort(),
+    missingFiles: unresolvedMissingFiles,
     validation
   };
 }

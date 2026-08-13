@@ -368,7 +368,14 @@ async function main(): Promise<void> {
     return;
   }
   const { plan, settings, configPath } = await buildMigrationPlan(args.vault);
-  process.stdout.write(`${JSON.stringify({ summary: summary(plan), blockedDeletions: plan.blockedDeletions, blockedChanges: plan.blockedChanges, validation: plan.validation }, null, 2)}\n`);
+  process.stdout.write(`${JSON.stringify({
+    summary: summary(plan),
+    newFiles: plan.newFiles,
+    overlongIndexes: plan.topology.overlongIndexes,
+    blockedDeletions: plan.blockedDeletions,
+    blockedChanges: plan.blockedChanges,
+    validation: plan.validation
+  }, null, 2)}\n`);
   if (args.command === "preview") {
     process.exitCode = validationFailureCount(plan.validation) === 0
       && plan.blockedDeletions.length === 0
