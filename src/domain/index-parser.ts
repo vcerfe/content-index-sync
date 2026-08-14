@@ -78,11 +78,11 @@ function safeDecode(value: string): string {
 
 function unwrapLink(link: string): string {
   const unwrapped = link.startsWith("<") && link.endsWith(">") ? link.slice(1, -1) : link;
-  return safeDecode(unwrapped.replaceAll("\\)", ")"));
+  return unwrapped.replaceAll("\\)", ")");
 }
 
 export function resolveIndexLink(indexPath: string, link: string): string | null {
-  const value = unwrapLink(link).split("#", 1)[0] ?? "";
+  const value = safeDecode(unwrapLink(link).split("#", 1)[0] ?? "");
   if (!value || /^(?:https?|mailto|obsidian):/iu.test(value)) return null;
   const baseParts = directoryForIndexPath(indexPath).split("/").filter(Boolean);
   const parts = [...baseParts];

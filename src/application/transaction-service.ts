@@ -116,8 +116,9 @@ export class TransactionService {
   }
 
   private async rollback(transaction: TransactionRecord): Promise<void> {
-    try {
-      for (const operation of [...transaction.operations].reverse()) {
+    const conflicts: string[] = [];
+    for (const operation of [...transaction.operations].reverse()) {
+      try {
         const file = this.app.vault.getFileByPath(operation.path);
         if (operation.kind === "create") {
           if (file) {
@@ -141,14 +142,18 @@ export class TransactionService {
         } else {
           await this.app.vault.create(operation.path, operation.beforeText);
         }
+      } catch (rollbackError) {
+        conflicts.push(rollbackError instanceof Error ? rollbackError.message : String(rollbackError));
       }
+    }
+    if (conflicts.length === 0) {
       transaction.status = "rolled_back";
       await this.runtime.saveTransaction(transaction);
-    } catch (rollbackError) {
-      transaction.status = "failed";
-      transaction.error = `${transaction.error ?? ""}\nRollback failed: ${String(rollbackError)}`.trim();
-      await this.runtime.saveTransaction(transaction);
-      throw new Error(`Transaction failed and automatic rollback also failed: ${transaction.id}`);
+      return;
     }
+    transaction.status = "failed";
+    transaction.error = `${transaction.error ?? ""}\nRollback failed: ${conflicts.join("；")}`.trim();
+    await this.runtime.saveTransaction(transaction);
+    throw new Error(`Transaction failed and automatic rollback also failed: ${transaction.id}`);
   }
 }

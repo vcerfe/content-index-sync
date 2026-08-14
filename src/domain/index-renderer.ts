@@ -24,7 +24,8 @@ function escapeTitle(title: string): string {
 }
 
 function formatLink(link: string): string {
-  return /[ ()#]/u.test(link) ? `<${link}>` : link;
+  const encoded = link.replaceAll("%", "%25").replaceAll("#", "%23");
+  return /[ ()]/u.test(encoded) ? `<${encoded}>` : encoded;
 }
 
 function importanceRank(value: string | null): number {

@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { DEFAULT_SETTINGS, loadContentIndexSettings } from "../../src/application/settings";
 import { KNOWN_MARKERS } from "../../src/domain/constants";
-import { parseIndex } from "../../src/domain/index-parser";
+import { addSummaryMarker, parseIndex, removeSummaryMarker, resolveIndexLink, summaryStatus } from "../../src/domain/index-parser";
 import { childEntryMap, renderIndex } from "../../src/domain/index-renderer";
 import type { NoteRecord } from "../../src/domain/model";
 import { normalizeSummaryPresentation, renderSummaryPresentation } from "../../src/domain/summary-markers";
@@ -186,4 +186,58 @@ test("an empty final notes section is idempotent", () => {
     existingChildEntries: childEntryMap([parsed])
   });
   assert.equal(second, first);
+});
+
+test("standard-looking headings inside code fences are ignored", () => {
+  const text = `# A 内容索引\n\n\`\`\`md\n## 内容说明\n伪区域\n\`\`\`\n\n## 内容说明\n真实说明\n\n## 目录概览\n概览\n\n## 重要内容\n\n## 最近新增或更新\n\n## 子目录\n\n## 全部笔记\n`;
+  const parsed = parseIndex("A/内容索引.md", text);
+  assert.equal(parsed.format, "v2");
+  assert.deepEqual(parsed.sectionErrors, []);
+  assert.equal(parsed.description, "真实说明");
+  assert.deepEqual(parsed.unmanagedContent, ["```md", "## 内容说明", "伪区域", "```"]);
+});
+
+test("missing, duplicate, and reordered standard sections are explicit validation errors", () => {
+  const duplicate = `# A\n\n## 内容说明\n一\n\n## 内容说明\n二\n\n## 目录概览\n\n## 重要内容\n\n## 子目录\n\n## 最近新增或更新\n\n## 全部笔记\n`;
+  const errors = parseIndex("A/内容索引.md", duplicate).sectionErrors;
+  assert(errors.includes("duplicate:description"));
+  assert(errors.includes("invalid:section_order"));
+});
+
+test("index links reject vault escapes and decode angle-bracket paths", () => {
+  assert.equal(resolveIndexLink("A/B/内容索引.md", "<../有%20空格.md>"), "A/有 空格.md");
+  assert.equal(resolveIndexLink("内容索引.md", "../outside.md"), null);
+  assert.equal(resolveIndexLink("A/内容索引.md", "https://example.com/note.md"), null);
+});
+
+test("summary status transitions normalize colored markers without nesting", () => {
+  const colored = '<font color="#123456">INDEX_REVIEW</font>：旧摘要';
+  assert.equal(summaryStatus(colored), "review");
+  assert.equal(addSummaryMarker("INDEX_MISSING", colored), "INDEX_MISSING：旧摘要");
+  assert.equal(removeSummaryMarker("INDEX_REVIEW", colored), "旧摘要");
+  assert.equal(renderSummaryPresentation("正文提到 INDEX_TODO 但不是状态", "#3366cc"), "正文提到 INDEX_TODO 但不是状态");
+});
+
+test("a valid index rewrite preserves content outside the six managed sections", () => {
+  const topology = buildIndexTopology(new Set(["A/note.md"]), DEFAULT_SETTINGS);
+  const node = topology.nodes.get("A/内容索引.md");
+  assert(node);
+  const records = new Map([["A/note.md", record("A/note.md", "新标题", "新摘要", null, "2026-08-01T00:00:00Z")]]);
+  const initial = renderIndex({ node, records, allNodes: topology.nodes, settings: DEFAULT_SETTINGS, existing: null, existingChildEntries: new Map() });
+  const customized = `${initial.trimEnd()}\n\n# 我的附加导航\n\n保留这段个人内容。\n`;
+  const parsed = parseIndex("A/内容索引.md", customized);
+  assert.deepEqual(parsed.unmanagedContent, ["# 我的附加导航", "保留这段个人内容。"]) ;
+  const updated = renderIndex({ node, records, allNodes: topology.nodes, settings: DEFAULT_SETTINGS, existing: parsed, existingChildEntries: new Map() });
+  assert.match(updated, /# 我的附加导航\n\n保留这段个人内容。/u);
+});
+
+test("rendering escapes user titles and formats links containing Markdown punctuation", () => {
+  const path = "A/子 目录/note (draft)#1.md";
+  const topology = buildIndexTopology(new Set([path]), DEFAULT_SETTINGS);
+  const node = topology.nodes.get("A/内容索引.md");
+  assert(node);
+  const records = new Map([[path, record(path, "标题 [草稿]", "摘要", null, "2026-08-01T00:00:00Z")]]);
+  const text = renderIndex({ node, records, allNodes: topology.nodes, settings: DEFAULT_SETTINGS, existing: null, existingChildEntries: new Map() });
+  assert.match(text, /\[标题 \\\[草稿\\\]\]\(<子 目录\/note \(draft\)#1\.md>\)/u);
+  assert.equal(parseIndex("A/内容索引.md", text).noteEntries[0]?.targetPath, path);
 });

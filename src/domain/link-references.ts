@@ -22,24 +22,27 @@ function visibleMarkdown(text: string): string {
 
 function decodedTarget(value: string): string {
   const unwrapped = value.startsWith("<") && value.endsWith(">") ? value.slice(1, -1) : value;
+  const withoutFragment = unwrapped.replaceAll("\\)", ")").split("#", 1)[0] ?? "";
   try {
-    return decodeURIComponent(unwrapped.replaceAll("\\)", ")").trim());
+    return decodeURIComponent(withoutFragment).trim();
   } catch {
-    return unwrapped.replaceAll("\\)", ")").trim();
+    return withoutFragment.trim();
   }
 }
 
 function referenceCandidates(sourcePath: string, rawTarget: string, wiki: boolean): Set<string> {
-  let target = decodedTarget(rawTarget).split("#", 1)[0] ?? "";
+  let target = decodedTarget(rawTarget);
   if (!target || /^(?:https?|mailto|obsidian):/iu.test(target)) return new Set();
   if (wiki && !target.toLowerCase().endsWith(".md")) target = `${target}.md`;
   const candidates = new Set<string>();
   const relative = resolveIndexLink(sourcePath, target);
   if (relative) candidates.add(relative);
-  try {
-    candidates.add(normalizeVaultPath(target));
-  } catch {
-    // A root-relative interpretation may escape the vault while the source-relative one remains valid.
+  if (wiki) {
+    try {
+      candidates.add(normalizeVaultPath(target));
+    } catch {
+      // A vault-root interpretation may escape the vault while the source-relative one remains valid.
+    }
   }
   return candidates;
 }
