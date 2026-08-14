@@ -1,5 +1,6 @@
 import type { ContentIndexSettings } from "../domain/model";
 import { normalizeVaultPath } from "../domain/path-utils";
+import { normalizeMarkerColor } from "../domain/summary-markers";
 
 export const DEFAULT_SETTINGS: ContentIndexSettings = {
   schemaVersion: 2,
@@ -12,6 +13,7 @@ export const DEFAULT_SETTINGS: ContentIndexSettings = {
   visibleItemCapacity: 24,
   maxNoteLift: 2,
   recentCount: 3,
+  markerColor: "#ff0000",
   excludedFolders: [],
   alwaysIndexFolders: [],
   chronologicalFolders: ["Diary"],
@@ -49,6 +51,7 @@ export function loadContentIndexSettings(value: unknown): ContentIndexSettings {
     ...DEFAULT_SETTINGS,
     ...raw,
     schemaVersion: 2,
+    markerColor: normalizeMarkerColor(raw.markerColor),
     excludedFolders: normalizedFolders(raw.excludedFolders),
     alwaysIndexFolders: normalizedFolders(raw.alwaysIndexFolders),
     chronologicalFolders: normalizedFolders(raw.chronologicalFolders)

@@ -6,6 +6,7 @@ export const REVIEW_MARKER = "INDEX_REVIEW";
 export const MISSING_MARKER = "INDEX_MISSING";
 export const MOVED_MARKER = "INDEX_MOVED?";
 export const PRIVATE_MARKER = "INDEX_PRIVATE";
+export const DEFAULT_MARKER_COLOR = "#ff0000";
 
 export const KNOWN_MARKERS = [
   TODO_MARKER,

@@ -16,6 +16,7 @@ export interface ContentIndexSettings {
   visibleItemCapacity: number;
   maxNoteLift: number;
   recentCount: number;
+  markerColor: string;
   excludedFolders: string[];
   alwaysIndexFolders: string[];
   chronologicalFolders: string[];

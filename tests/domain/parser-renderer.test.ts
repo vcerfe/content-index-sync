@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { DEFAULT_SETTINGS } from "../../src/application/settings";
+import { DEFAULT_SETTINGS, loadContentIndexSettings } from "../../src/application/settings";
 import { parseIndex } from "../../src/domain/index-parser";
 import { childEntryMap, renderIndex } from "../../src/domain/index-renderer";
 import type { NoteRecord } from "../../src/domain/model";
@@ -46,6 +46,11 @@ test("content outside legacy managed structure is identified as user content", (
   assert.deepEqual(parseIndex("A/内容索引.md", text).unmanagedContent, ["我的人工说明"]);
 });
 
+test("marker color settings accept six-digit hex colors and reject invalid values", () => {
+  assert.equal(loadContentIndexSettings({ ...DEFAULT_SETTINGS, markerColor: "#3A6BC2" }).markerColor, "#3a6bc2");
+  assert.equal(loadContentIndexSettings({ ...DEFAULT_SETTINGS, markerColor: "red" }).markerColor, "#ff0000");
+});
+
 test("v2 renderer keeps continuous numbering and separates shortcut links", () => {
   const paths = new Set(["A/direct.md", "A/x/one.md", "A/y/two.md"]);
   const topology = buildIndexTopology(paths, DEFAULT_SETTINGS);
@@ -76,6 +81,28 @@ test("v2 renderer keeps continuous numbering and separates shortcut links", () =
     existing: parsed,
     existingChildEntries: childEntryMap([parsed])
   }), text);
+
+  const customColorText = renderIndex({
+    node,
+    records,
+    allNodes: topology.nodes,
+    settings: { ...DEFAULT_SETTINGS, markerColor: "#3366cc" },
+    existing: parsed,
+    existingChildEntries: childEntryMap([parsed])
+  });
+  assert.match(customColorText, /<font color="#3366cc">INDEX_TODO<\/font>/u);
+  assert.doesNotMatch(customColorText, /<font color="#ff0000">INDEX_TODO<\/font>/u);
+  const customParsed = parseIndex("A/内容索引.md", customColorText);
+  assert.equal(customParsed.description, "INDEX_TODO");
+  assert.equal(customParsed.noteEntries.find((entry) => entry.title === "甲")?.summary, "INDEX_TODO");
+  assert.equal(renderIndex({
+    node,
+    records,
+    allNodes: topology.nodes,
+    settings: { ...DEFAULT_SETTINGS, markerColor: "#3366cc" },
+    existing: customParsed,
+    existingChildEntries: childEntryMap([customParsed])
+  }), customColorText);
 });
 
 test("numbered headings remain valid management boundaries and are preserved", () => {

@@ -58,6 +58,14 @@ export class ContentIndexSettingTab extends PluginSettingTab {
         }
       }));
 
+    new Setting(this.containerEl).setName("显示").setHeading();
+    new Setting(this.containerEl)
+      .setName("待整理标记颜色")
+      .setDesc("用于 INDEX_TODO、INDEX_REVIEW、INDEX_MISSING、INDEX_MOVED? 和 INDEX_PRIVATE；更改后自动更新现有内容索引。")
+      .addColorPicker((picker) => picker.setValue(this.plugin.settings.markerColor).onChange(async (value) => {
+        await this.plugin.updateMarkerColor(value);
+      }));
+
     new Setting(this.containerEl).setName("内容范围").setHeading();
     new Setting(this.containerEl)
       .setName("排除目录")

@@ -3,8 +3,9 @@ import { EventScheduler } from "./application/event-scheduler";
 import { deepMaintenanceDue, loadContentIndexSettings } from "./application/settings";
 import { SyncCoordinator } from "./application/sync-coordinator";
 import { TransactionService } from "./application/transaction-service";
-import { INDEX_FILENAME } from "./domain/constants";
+import { INDEX_FILENAME, KNOWN_MARKERS } from "./domain/constants";
 import type { ContentIndexSettings, SyncMode, SyncPlan, SyncTask } from "./domain/model";
+import { normalizeMarkerColor } from "./domain/summary-markers";
 import { RuntimeRepository } from "./infrastructure/runtime-repository";
 import { VaultScanner } from "./infrastructure/vault-scanner";
 import type { ContentIndexPluginApi } from "./ui/api";
@@ -20,6 +21,8 @@ export default class ContentIndexSyncPlugin extends Plugin implements ContentInd
   private scheduler!: EventScheduler;
   private statusBar!: HTMLElement;
   private deepMaintenanceTimer: number | null = null;
+  private markerColorSyncTimer: number | null = null;
+  private indexViewMeasureFrame: number | null = null;
 
   override async onload(): Promise<void> {
     this.settings = loadContentIndexSettings(await this.loadData());
@@ -58,6 +61,8 @@ export default class ContentIndexSyncPlugin extends Plugin implements ContentInd
     this.registerEvent(this.app.workspace.on("file-menu", (menu, file) => this.addFolderMenu(menu, file)));
     this.registerEvent(this.app.workspace.on("file-open", () => this.refreshIndexViewClasses()));
     this.registerEvent(this.app.workspace.on("active-leaf-change", () => this.refreshIndexViewClasses()));
+    this.registerEvent(this.app.workspace.on("layout-change", () => this.refreshIndexViewClasses()));
+    this.registerEvent(this.app.workspace.on("css-change", () => this.refreshIndexViewClasses()));
 
     this.app.workspace.onLayoutReady(() => {
       this.refreshIndexViewClasses();
@@ -68,12 +73,23 @@ export default class ContentIndexSyncPlugin extends Plugin implements ContentInd
   override onunload(): void {
     this.scheduler.dispose();
     if (this.deepMaintenanceTimer !== null) window.clearInterval(this.deepMaintenanceTimer);
+    if (this.markerColorSyncTimer !== null) window.clearTimeout(this.markerColorSyncTimer);
+    if (this.indexViewMeasureFrame !== null) window.cancelAnimationFrame(this.indexViewMeasureFrame);
     this.clearIndexViewClasses();
     this.app.workspace.detachLeavesOfType(MAINTENANCE_VIEW_TYPE);
   }
 
   async saveSettings(): Promise<void> {
     await this.saveData(this.settings);
+  }
+
+  async updateMarkerColor(value: string): Promise<void> {
+    const markerColor = normalizeMarkerColor(value);
+    if (markerColor === this.settings.markerColor) return;
+    this.settings.markerColor = markerColor;
+    await this.saveSettings();
+    this.applyMarkerColorToOpenViews();
+    this.scheduleMarkerColorSync();
   }
 
   async runSync(kind: "incremental" | "full" | "migration", confirmedDeletedPaths: ReadonlySet<string> = new Set()): Promise<SyncPlan | null> {
@@ -261,6 +277,49 @@ export default class ContentIndexSyncPlugin extends Plugin implements ContentInd
         leaf.view.file?.name === INDEX_FILENAME
       );
     }
+    this.applyMarkerColorToOpenViews();
+    this.requestIndexViewMeasurements();
+  }
+
+  private applyMarkerColorToOpenViews(): void {
+    for (const leaf of this.app.workspace.getLeavesOfType("markdown")) {
+      if (!(leaf.view instanceof MarkdownView) || leaf.view.file?.name !== INDEX_FILENAME) continue;
+      leaf.view.containerEl.querySelectorAll("font").forEach((element) => {
+        if (KNOWN_MARKERS.some((marker) => marker === element.textContent?.trim())) {
+          (element as HTMLElement).style.color = this.settings.markerColor;
+        }
+      });
+    }
+  }
+
+  private requestIndexViewMeasurements(): void {
+    this.measureIndexViews();
+    if (this.indexViewMeasureFrame !== null) window.cancelAnimationFrame(this.indexViewMeasureFrame);
+    this.indexViewMeasureFrame = window.requestAnimationFrame(() => {
+      this.indexViewMeasureFrame = null;
+      this.measureIndexViews();
+    });
+  }
+
+  private measureIndexViews(): void {
+    for (const leaf of this.app.workspace.getLeavesOfType("markdown")) {
+      if (!(leaf.view instanceof MarkdownView) || leaf.view.file?.name !== INDEX_FILENAME) continue;
+      const editor = leaf.view.editor as unknown as { cm?: { requestMeasure(): void } };
+      editor.cm?.requestMeasure();
+    }
+  }
+
+  private scheduleMarkerColorSync(delay = 400): void {
+    if (this.markerColorSyncTimer !== null) window.clearTimeout(this.markerColorSyncTimer);
+    this.markerColorSyncTimer = window.setTimeout(() => {
+      this.markerColorSyncTimer = null;
+      if (!this.settings.migrationCompleted) return;
+      if (this.coordinator.isRunning()) {
+        this.scheduleMarkerColorSync(500);
+        return;
+      }
+      void this.runSync("incremental");
+    }, delay);
   }
 
   private clearIndexViewClasses(): void {

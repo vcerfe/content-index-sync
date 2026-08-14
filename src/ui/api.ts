@@ -5,6 +5,7 @@ export interface ContentIndexPluginApi {
   settings: ContentIndexSettings;
   runtime: RuntimeRepository;
   saveSettings(): Promise<void>;
+  updateMarkerColor(value: string): Promise<void>;
   runSync(kind: "incremental" | "full" | "migration", confirmedDeletedPaths?: ReadonlySet<string>): Promise<SyncPlan | null>;
   previewFullMaintenance(): Promise<SyncPlan | null>;
   openVaultFile(path: string): Promise<void>;
