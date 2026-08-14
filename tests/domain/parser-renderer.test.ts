@@ -1,9 +1,11 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { DEFAULT_SETTINGS, loadContentIndexSettings } from "../../src/application/settings";
+import { KNOWN_MARKERS } from "../../src/domain/constants";
 import { parseIndex } from "../../src/domain/index-parser";
 import { childEntryMap, renderIndex } from "../../src/domain/index-renderer";
 import type { NoteRecord } from "../../src/domain/model";
+import { normalizeSummaryPresentation, renderSummaryPresentation } from "../../src/domain/summary-markers";
 import { buildIndexTopology } from "../../src/domain/topology";
 
 function record(path: string, title: string, summary: string, importance: string | null, activityAt: string): NoteRecord {
@@ -46,9 +48,24 @@ test("content outside legacy managed structure is identified as user content", (
   assert.deepEqual(parseIndex("A/内容索引.md", text).unmanagedContent, ["我的人工说明"]);
 });
 
-test("marker color settings accept six-digit hex colors and reject invalid values", () => {
+test("marker color settings accept six-digit hex colors and expose invalid values", () => {
+  assert.equal(loadContentIndexSettings({ schemaVersion: 2 }).markerColor, "#ff0000");
   assert.equal(loadContentIndexSettings({ ...DEFAULT_SETTINGS, markerColor: "#3A6BC2" }).markerColor, "#3a6bc2");
-  assert.equal(loadContentIndexSettings({ ...DEFAULT_SETTINGS, markerColor: "red" }).markerColor, "#ff0000");
+  assert.throws(
+    () => loadContentIndexSettings({ ...DEFAULT_SETTINGS, markerColor: "red" }),
+    /#rrggbb/u
+  );
+});
+
+test("every maintenance marker migrates from an old color to the configured color", () => {
+  for (const marker of KNOWN_MARKERS) {
+    const oldPresentation = `<font color="#884422">${marker}</font>：原摘要`;
+    assert.equal(normalizeSummaryPresentation(oldPresentation), `${marker}：原摘要`);
+    assert.equal(
+      renderSummaryPresentation(oldPresentation, "#3366cc"),
+      `<font color="#3366cc">${marker}</font>：原摘要`
+    );
+  }
 });
 
 test("v2 renderer keeps continuous numbering and separates shortcut links", () => {

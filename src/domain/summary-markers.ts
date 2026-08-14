@@ -12,9 +12,11 @@ const COLORED_MARKER = new RegExp(
 const HEX_COLOR = /^#[0-9a-f]{6}$/iu;
 
 export function normalizeMarkerColor(value: unknown): string {
-  if (typeof value !== "string") return DEFAULT_MARKER_COLOR;
+  if (value === undefined || value === null) return DEFAULT_MARKER_COLOR;
+  if (typeof value !== "string") throw new Error("待整理标记颜色必须是六位十六进制颜色。");
   const normalized = value.trim().toLowerCase();
-  return HEX_COLOR.test(normalized) ? normalized : DEFAULT_MARKER_COLOR;
+  if (!HEX_COLOR.test(normalized)) throw new Error("待整理标记颜色必须使用 #rrggbb 格式。");
+  return normalized;
 }
 
 export function normalizeSummaryPresentation(summary: string): string {
