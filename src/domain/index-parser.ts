@@ -19,6 +19,7 @@ import {
   normalizeVaultPath,
   parentPath
 } from "./path-utils";
+import { normalizeSummaryPresentation } from "./summary-markers";
 
 const NOTE_ENTRY = /^(?<number>\d+)\.\s+\[(?<title>.*?)\]\((?<link><[^>]*>|(?:\\\)|[^)])*)\)\s*[：:]\s*(?<summary>.*)$/u;
 const LINKED_CHILD_ENTRY = /^[-*+]\s+\[(?<title>.*?)\]\((?<link><[^>]*>|(?:\\\)|[^)])*)\)(?<meta>\s*[（(][^：:\n]*[）)])?\s*[：:]\s*(?<summary>.*?)(?:\s*<!--\s*CONTENT-INDEX:DIR\s+(?<directory>.*?)\s*-->)?$/u;
@@ -185,7 +186,7 @@ function parseNoteEntries(indexPath: string, block: string, baseLine = 0): Index
       indexPath,
       targetPath,
       title: title.replaceAll("\\[", "[").replaceAll("\\]", "]"),
-      summary: summary.trim(),
+      summary: normalizeSummaryPresentation(summary),
       lineNumber: baseLine + offset + 1,
       displayedNumber: Number(number)
     });
@@ -219,7 +220,7 @@ function parseChildEntries(indexPath: string, block: string, baseLine = 0): Chil
         directoryPath,
         targetIndexPath,
         title,
-        summary: summary.trim(),
+        summary: normalizeSummaryPresentation(summary),
         linkMeta: linked.groups.meta?.trim() ?? "",
         lineNumber: baseLine + offset + 1
       });
@@ -233,7 +234,7 @@ function parseChildEntries(indexPath: string, block: string, baseLine = 0): Chil
       directoryPath: inferredLocalDirectory(indexPath, title),
       targetIndexPath: null,
       title,
-      summary: summary.trim(),
+      summary: normalizeSummaryPresentation(summary),
       linkMeta: local.groups.meta?.trim() ?? "",
       lineNumber: baseLine + offset + 1
     });
@@ -255,7 +256,7 @@ function stripLegacyManagedStructure(text: string): string[] {
     }
   }
   return remaining.split(/\r?\n/u).map((line) => line.trim()).filter((line) => {
-    if (!line || line === TODO_MARKER) return false;
+    if (!line || normalizeSummaryPresentation(line) === TODO_MARKER) return false;
     const heading = line.match(/^#{1,6}\s+(.+?)\s*$/u);
     if (!heading?.[1]) return true;
     if (line.startsWith("# ")) return false;
@@ -307,8 +308,8 @@ export function parseIndex(path: string, text: string): ParsedIndex {
     text,
     format,
     description: format === "v2"
-      ? headingData.sections.description?.body.trim() || TODO_MARKER
-      : extractManagedBlock(text, "description")?.trim() || TODO_MARKER,
+      ? normalizeSummaryPresentation(headingData.sections.description?.body || TODO_MARKER)
+      : normalizeSummaryPresentation(extractManagedBlock(text, "description") || TODO_MARKER),
     noteEntries: parseNoteEntries(path, markedNotes ?? legacyNotes ?? notesSection?.body ?? text, notesSection?.lineNumber ?? 0),
     childEntries: parseChildEntries(path, markedChildren ?? legacyChildren ?? childrenSection?.body ?? "", childrenSection?.lineNumber ?? 0),
     sections: headingData.sections,
@@ -320,7 +321,7 @@ export function parseIndex(path: string, text: string): ParsedIndex {
 }
 
 export function summaryStatus(summary: string): SummaryStatus {
-  const normalized = summary.trim();
+  const normalized = normalizeSummaryPresentation(summary);
   if (!normalized || normalized === TODO_MARKER) return "todo";
   const marker = KNOWN_MARKERS.find((candidate) => normalized === candidate || normalized.startsWith(`${candidate}：`) || normalized.startsWith(`${candidate}:`));
   if (!marker) return "done";
@@ -332,7 +333,7 @@ export function summaryStatus(summary: string): SummaryStatus {
 }
 
 export function addSummaryMarker(marker: string, summary: string): string {
-  let value = summary.trim();
+  let value = normalizeSummaryPresentation(summary);
   for (const known of KNOWN_MARKERS) {
     if (value === known) value = "";
     else if (value.startsWith(`${known}：`) || value.startsWith(`${known}:`)) value = value.slice(known.length + 1).trim();
@@ -341,7 +342,7 @@ export function addSummaryMarker(marker: string, summary: string): string {
 }
 
 export function removeSummaryMarker(marker: string, summary: string): string {
-  const value = summary.trim();
+  const value = normalizeSummaryPresentation(summary);
   if (value === marker) return "";
   for (const separator of ["：", ":"]) {
     if (value.startsWith(`${marker}${separator}`)) return value.slice(marker.length + 1).trim();

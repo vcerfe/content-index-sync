@@ -1,3 +1,9 @@
+.content-index-sync-index-editor .markdown-source-view.mod-cm6 .cm-line.HyperMD-blank-line,
+.content-index-sync-index-editor .markdown-source-view.mod-cm6 .cm-line:has(> br:only-child) {
+  line-height: var(--line-height-normal) !important;
+  min-height: 1em !important;
+}
+
 .content-index-sync-status-card {
   display: grid;
   grid-template-columns: repeat(3, minmax(72px, 1fr));

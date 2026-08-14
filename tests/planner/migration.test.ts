@@ -144,7 +144,10 @@ test("a missing note remains in its index until explicitly confirmed", () => {
   });
   const missing = plan.nextState.notes["A/missing.md"];
   assert.equal(missing?.summaryStatus, "missing");
-  assert.match(plan.writes.find((write) => write.path === "A/内容索引.md")?.afterText ?? "", /INDEX_MISSING：保留摘要/u);
+  assert.match(
+    plan.writes.find((write) => write.path === "A/内容索引.md")?.afterText ?? "",
+    /<font color="#ff0000">INDEX_MISSING<\/font>：保留摘要/u
+  );
 });
 
 test("a unique hash move preserves title, summary, and activity time", () => {

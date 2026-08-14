@@ -62,10 +62,20 @@ test("v2 renderer keeps continuous numbering and separates shortcut links", () =
   assert.deepEqual(parsed.sectionErrors, []);
   assert.equal(parsed.noteEntries.length, 3);
   assert.deepEqual(parsed.noteEntries.map((entry) => entry.displayedNumber), [1, 2, 3]);
+  assert.equal(parsed.description, "INDEX_TODO");
+  assert.equal(parsed.noteEntries.find((entry) => entry.title === "甲")?.summary, "INDEX_TODO");
   assert.match(text, /## 重要内容[\s\S]*\[直属\]/u);
   assert.match(text, /## 最近新增或更新[\s\S]*\[甲\]/u);
   assert.doesNotMatch(text, /<!--\s*CONTENT-INDEX/u);
-  assert.match(text, /- \*\*x\*\*（本页收录，1 篇）：INDEX_TODO/u);
+  assert.match(text, /- \*\*x\*\*（本页收录，1 篇）：<font color="#ff0000">INDEX_TODO<\/font>/u);
+  assert.equal(renderIndex({
+    node,
+    records,
+    allNodes: topology.nodes,
+    settings: DEFAULT_SETTINGS,
+    existing: parsed,
+    existingChildEntries: childEntryMap([parsed])
+  }), text);
 });
 
 test("numbered headings remain valid management boundaries and are preserved", () => {

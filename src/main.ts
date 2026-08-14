@@ -56,8 +56,11 @@ export default class ContentIndexSyncPlugin extends Plugin implements ContentInd
     this.registerEvent(this.app.vault.on("delete", (file) => this.scheduler.queueCreateOrDelete(file)));
     this.registerEvent(this.app.vault.on("rename", (file, oldPath) => this.scheduler.queueRename(file, oldPath)));
     this.registerEvent(this.app.workspace.on("file-menu", (menu, file) => this.addFolderMenu(menu, file)));
+    this.registerEvent(this.app.workspace.on("file-open", () => this.refreshIndexViewClasses()));
+    this.registerEvent(this.app.workspace.on("active-leaf-change", () => this.refreshIndexViewClasses()));
 
     this.app.workspace.onLayoutReady(() => {
+      this.refreshIndexViewClasses();
       void this.initializeAfterLayout();
     });
   }
@@ -65,6 +68,7 @@ export default class ContentIndexSyncPlugin extends Plugin implements ContentInd
   override onunload(): void {
     this.scheduler.dispose();
     if (this.deepMaintenanceTimer !== null) window.clearInterval(this.deepMaintenanceTimer);
+    this.clearIndexViewClasses();
     this.app.workspace.detachLeavesOfType(MAINTENANCE_VIEW_TYPE);
   }
 
@@ -247,6 +251,24 @@ export default class ContentIndexSyncPlugin extends Plugin implements ContentInd
     return this.app.workspace.getLeavesOfType("markdown").find((leaf) => {
       return leaf.view instanceof MarkdownView && leaf.view.file?.path === path;
     }) ?? null;
+  }
+
+  private refreshIndexViewClasses(): void {
+    for (const leaf of this.app.workspace.getLeavesOfType("markdown")) {
+      if (!(leaf.view instanceof MarkdownView)) continue;
+      leaf.view.containerEl.classList.toggle(
+        "content-index-sync-index-editor",
+        leaf.view.file?.name === INDEX_FILENAME
+      );
+    }
+  }
+
+  private clearIndexViewClasses(): void {
+    for (const leaf of this.app.workspace.getLeavesOfType("markdown")) {
+      if (leaf.view instanceof MarkdownView) {
+        leaf.view.containerEl.classList.remove("content-index-sync-index-editor");
+      }
+    }
   }
 
   private addFolderMenu(menu: Menu, file: TAbstractFile): void {

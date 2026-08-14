@@ -8,6 +8,7 @@ import {
   parentPath,
   relativePath
 } from "./path-utils";
+import { renderSummaryPresentation } from "./summary-markers";
 
 export interface RenderContext {
   node: IndexNode;
@@ -95,9 +96,9 @@ function renderChildren(context: RenderContext): string {
       ?? descendants.filter((record) => isWithin(record.path, directoryPath)).length;
     if (childNode) {
       const link = formatLink(relativePath(context.node.directoryPath, childIndexPath));
-      lines.push(`- [${escapeTitle(title)}](${link})（${count} 篇）：${summary}`);
+      lines.push(`- [${escapeTitle(title)}](${link})（${count} 篇）：${renderSummaryPresentation(summary)}`);
     } else {
-      lines.push(`- **${title}**（本页收录，${count} 篇）：${summary}`);
+      lines.push(`- **${title}**（本页收录，${count} 篇）：${renderSummaryPresentation(summary)}`);
     }
   }
   return lines.join("\n");
@@ -105,7 +106,7 @@ function renderChildren(context: RenderContext): string {
 
 function renderRecordLine(number: number, context: RenderContext, record: NoteRecord): string {
   const link = formatLink(relativePath(context.node.directoryPath, record.path));
-  return `${number}. [${escapeTitle(record.title)}](${link})：${record.summary}`;
+  return `${number}. [${escapeTitle(record.title)}](${link})：${renderSummaryPresentation(record.summary)}`;
 }
 
 function existingNestedHeading(context: RenderContext, level: 3 | 4, label: string): string {
@@ -172,7 +173,7 @@ function renderNotes(context: RenderContext): string {
 
 function renderedBodies(context: RenderContext): Record<IndexSectionKey, string> {
   return {
-    description: context.existing?.description || TODO_MARKER,
+    description: renderSummaryPresentation(context.existing?.description || TODO_MARKER),
     overview: renderOverview(context),
     important: renderImportant(context),
     recent: renderRecent(context),
