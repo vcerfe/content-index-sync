@@ -46,7 +46,8 @@ export default class ContentIndexSyncPlugin extends Plugin implements ContentInd
     this.registerView(MAINTENANCE_VIEW_TYPE, (leaf) => new MaintenanceView(leaf, this));
     this.addRibbonIcon("refresh-cw", "同步内容索引", () => void this.runSync("incremental"));
     this.addRibbonIcon("book-open", "打开当前笔记的索引", () => void this.openCurrentFileIndex());
-    this.addRibbonIcon("layout-dashboard", "打开索引维护中心", () => void this.openMaintenanceView());
+    const organizeRibbonButton = this.addRibbonIcon("list-checks", "打开内容索引整理中心", () => void this.openMaintenanceView());
+    organizeRibbonButton.addClass("content-index-sync-organize-ribbon");
     this.registerCommands();
     this.addSettingTab(new ContentIndexSettingTab(this.app, this));
 
@@ -226,7 +227,7 @@ export default class ContentIndexSyncPlugin extends Plugin implements ContentInd
     this.addCommand({ id: "quick-sync", name: "快速同步", callback: () => void this.runSync("incremental") });
     this.addCommand({ id: "preview-full-maintenance", name: "预览完整维护", callback: () => void this.previewFullMaintenance() });
     this.addCommand({ id: "run-full-maintenance", name: "立即完整维护", callback: () => void this.runSync("full") });
-    this.addCommand({ id: "open-maintenance-center", name: "打开维护中心", callback: () => void this.openMaintenanceView() });
+    this.addCommand({ id: "open-maintenance-center", name: "打开内容索引整理中心", callback: () => void this.openMaintenanceView() });
     this.addCommand({ id: "continue-maintenance-task", name: "继续上次索引整理", callback: () => void this.continueMaintenanceTask() });
     this.addCommand({ id: "open-current-note-index", name: "打开当前笔记的索引", callback: () => void this.openCurrentFileIndex() });
   }
@@ -235,7 +236,7 @@ export default class ContentIndexSyncPlugin extends Plugin implements ContentInd
     let leaf = this.app.workspace.getLeavesOfType(MAINTENANCE_VIEW_TYPE)[0] ?? null;
     if (!leaf) {
       leaf = this.app.workspace.getRightLeaf(false);
-      if (!leaf) throw new Error("无法创建内容索引维护中心视图。");
+      if (!leaf) throw new Error("无法创建内容索引整理中心视图。");
       await leaf.setViewState({ type: MAINTENANCE_VIEW_TYPE, active: true });
     }
     await this.app.workspace.revealLeaf(leaf);
