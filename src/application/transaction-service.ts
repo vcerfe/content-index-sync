@@ -65,7 +65,13 @@ export class TransactionService {
       await hooks.validateWrittenTarget();
       for (const operation of transaction.operations.filter((item) => item.kind === "delete")) {
         const file = this.app.vault.getFileByPath(operation.path);
-        if (file) await this.app.fileManager.trashFile(file);
+        if (file) {
+          const current = await this.app.vault.read(file);
+          if (operation.beforeHash && sha256(current) !== operation.beforeHash) {
+            throw new Error(`Delete precondition failed: ${operation.path}`);
+          }
+          await this.app.fileManager.trashFile(file);
+        }
       }
       await hooks.validateFinalVault();
       await hooks.commitRuntime();

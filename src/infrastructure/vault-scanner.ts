@@ -5,6 +5,7 @@ import { FileSystemAdapter, type App } from "obsidian";
 import { INDEX_FILENAME } from "../domain/constants";
 import type { ContentIndexSettings, NoteRecord, RuntimeState, ScannedNote } from "../domain/model";
 import { indexFieldsHash, parseMetadata, semanticText, sha256 } from "../domain/metadata";
+import { externalIndexReferencesFromText } from "../domain/link-references";
 import { basename, isWithin, normalizeVaultPath, shouldSkipPath } from "../domain/path-utils";
 
 export interface ScanOptions {
@@ -120,7 +121,10 @@ export class VaultScanner {
       });
     }
     const externalIndexReferences = options.deep
-      ? this.externalIndexReferencesFromText(indexes, sourceTexts)
+      ? this.mergeExternalIndexReferences(
+        externalIndexReferencesFromText(indexes.keys(), sourceTexts),
+        this.externalIndexReferencesFromCache(indexes)
+      )
       : this.externalIndexReferencesFromCache(indexes);
     return { notes, indexes, externalIndexReferences };
   }
@@ -140,21 +144,15 @@ export class VaultScanner {
     return references;
   }
 
-  private externalIndexReferencesFromText(
-    indexes: ReadonlyMap<string, string>,
-    sourceTexts: ReadonlyMap<string, string>
-  ): Map<string, string[]> {
-    const references = new Map<string, string[]>();
-    for (const [sourcePath, text] of sourceTexts) {
-      if (!text.includes(INDEX_FILENAME)) continue;
-      for (const indexPath of indexes.keys()) {
-        const directoryName = basename(path.posix.dirname(indexPath));
-        if (!text.includes(indexPath) && !text.includes(`${directoryName}/${INDEX_FILENAME}`) && !text.includes(`[[${indexPath}`)) continue;
-        const sources = references.get(indexPath) ?? [];
-        sources.push(sourcePath);
-        references.set(indexPath, sources);
+  private mergeExternalIndexReferences(...maps: ReadonlyMap<string, string[]>[]): Map<string, string[]> {
+    const merged = new Map<string, Set<string>>();
+    for (const references of maps) {
+      for (const [indexPath, sources] of references) {
+        const values = merged.get(indexPath) ?? new Set<string>();
+        for (const source of sources) values.add(source);
+        merged.set(indexPath, values);
       }
     }
-    return references;
+    return new Map([...merged].map(([indexPath, sources]) => [indexPath, [...sources].sort()]));
   }
 }

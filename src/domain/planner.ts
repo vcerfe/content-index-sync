@@ -202,9 +202,9 @@ export function buildSyncPlan(input: BuildPlanInput): SyncPlan {
   const current = new Map(input.scannedNotes.map((note) => [note.path, note]));
   const oldRecords = new Map(Object.entries(input.previousState?.notes ?? {}));
   const currentPaths = new Set(current.keys());
-  const oldPresentPaths = new Set([...oldRecords].filter(([, record]) => record.fileStatus === "present").map(([path]) => path));
-  const missingCandidates = new Set([...oldPresentPaths].filter((path) => !currentPaths.has(path)));
-  const newCandidates = new Set([...currentPaths].filter((path) => !oldPresentPaths.has(path)));
+  const oldKnownPaths = new Set(oldRecords.keys());
+  const missingCandidates = new Set([...oldKnownPaths].filter((path) => !currentPaths.has(path)));
+  const newCandidates = new Set([...currentPaths].filter((path) => !oldKnownPaths.has(path)));
   const movedFiles = uniqueHashMoves(oldRecords, current, missingCandidates, newCandidates);
   for (const [oldPath, newPath] of input.renameHints ?? []) {
     if (missingCandidates.has(oldPath) && newCandidates.has(newPath)) movedFiles.set(oldPath, newPath);

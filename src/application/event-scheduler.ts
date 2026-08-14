@@ -73,10 +73,15 @@ export class EventScheduler {
   }
 
   private schedule(delay: number): void {
-    if (!this.getSettings().automaticIncrementalSync || this.coordinator.isRunning()) return;
+    if (!this.getSettings().automaticIncrementalSync) return;
     if (this.timer !== null) window.clearTimeout(this.timer);
     this.timer = window.setTimeout(() => {
       this.timer = null;
+      if (!this.getSettings().automaticIncrementalSync) return;
+      if (this.coordinator.isRunning()) {
+        this.schedule(250);
+        return;
+      }
       const forcePaths = new Set(this.forcePaths);
       const renameHints = new Map(this.renameHints);
       this.forcePaths.clear();

@@ -6,6 +6,7 @@ import { loadContentIndexSettings } from "../application/settings";
 import { convertLegacyState } from "../application/legacy-migration";
 import { INDEX_FILENAME } from "../domain/constants";
 import { indexFieldsHash, parseMetadata, semanticText, sha256 } from "../domain/metadata";
+import { externalIndexReferencesFromText } from "../domain/link-references";
 import type { ContentIndexSettings, RuntimeState, ScannedNote, SyncPlan, TransactionRecord } from "../domain/model";
 import { buildSyncPlan } from "../domain/planner";
 import { isWithin, normalizeVaultPath, shouldSkipPath } from "../domain/path-utils";
@@ -123,20 +124,7 @@ async function scanVault(vault: string, settings: ContentIndexSettings): Promise
 }
 
 function externalIndexReferences(snapshot: FileSnapshot): Map<string, string[]> {
-  const result = new Map<string, string[]>();
-  const indexPaths = new Set(snapshot.indexes.keys());
-  for (const [sourcePath, text] of snapshot.sourceTexts) {
-    if (!text.includes(INDEX_FILENAME)) continue;
-    for (const indexPath of indexPaths) {
-      const targetName = path.posix.basename(path.posix.dirname(indexPath));
-      if (text.includes(indexPath) || text.includes(`${targetName}/${INDEX_FILENAME}`) || text.includes(`[[${indexPath}`)) {
-        const sources = result.get(indexPath) ?? [];
-        sources.push(sourcePath);
-        result.set(indexPath, sources);
-      }
-    }
-  }
-  return result;
+  return externalIndexReferencesFromText(snapshot.indexes.keys(), snapshot.sourceTexts);
 }
 
 function summary(plan: SyncPlan): Record<string, number> {
@@ -317,9 +305,13 @@ async function applyPlan(vault: string, plan: SyncPlan, settings: ContentIndexSe
       await writeAtomic(target, write.afterText);
     }
     await validateFilesystem(vault, plan, settings);
-    for (const indexPath of plan.deletions) {
-      const source = vaultFile(vault, indexPath);
-      const target = path.join(trashRoot, ...indexPath.split("/"));
+    for (const operation of transaction.operations.filter((item) => item.kind === "delete")) {
+      const source = vaultFile(vault, operation.path);
+      const current = await fs.readFile(source, "utf8");
+      if (operation.beforeHash && sha256(current) !== operation.beforeHash) {
+        throw new Error(`Delete precondition failed: ${operation.path}`);
+      }
+      const target = path.join(trashRoot, ...operation.path.split("/"));
       await fs.mkdir(path.dirname(target), { recursive: true });
       await fs.rename(source, target);
     }
