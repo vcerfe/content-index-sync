@@ -1,4 +1,5 @@
 import type { ContentIndexSettings } from "../domain/model";
+import { DEFAULT_MARKER_COLOR } from "../domain/constants";
 import { normalizeVaultPath } from "../domain/path-utils";
 import { normalizeMarkerColor } from "../domain/summary-markers";
 
@@ -13,7 +14,7 @@ export const DEFAULT_SETTINGS: ContentIndexSettings = {
   visibleItemCapacity: 24,
   maxNoteLift: 2,
   recentCount: 3,
-  markerColor: "#ff0000",
+  markerColor: DEFAULT_MARKER_COLOR,
   excludedFolders: [],
   alwaysIndexFolders: [],
   chronologicalFolders: ["Diary"],

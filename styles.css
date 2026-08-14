@@ -4,6 +4,11 @@
   min-height: 1em !important;
 }
 
+.content-index-sync-index-editor .markdown-source-view.mod-cm6 .cm-line.HyperMD-header {
+  margin-block-start: 0 !important;
+  margin-block-end: 0 !important;
+}
+
 .content-index-sync-status-card {
   display: grid;
   grid-template-columns: repeat(3, minmax(72px, 1fr));
