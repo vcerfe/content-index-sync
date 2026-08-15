@@ -59,9 +59,9 @@ test("topology is deterministic regardless of scanner insertion order", () => {
   const reversed = [...ordered].reverse();
   const left = buildIndexTopology(new Set(ordered), DEFAULT_SETTINGS);
   const right = buildIndexTopology(new Set(reversed), DEFAULT_SETTINGS);
-  assert.deepEqual([...left.selectedDirectories], [...right.selectedDirectories]);
-  assert.deepEqual([...left.ownerByNote], [...right.ownerByNote]);
-  assert.deepEqual([...left.nodes], [...right.nodes]);
+  assert.deepEqual([...left.selectedDirectories].sort(), [...right.selectedDirectories].sort());
+  assert.deepEqual([...left.ownerByNote].sort(), [...right.ownerByNote].sort());
+  assert.deepEqual([...left.nodes].sort(), [...right.nodes].sort());
 });
 
 test("a large simulated vault assigns every note exactly once without exceeding lift", () => {

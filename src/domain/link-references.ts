@@ -6,16 +6,22 @@ const WIKI_LINK = /!?\[\[(?<target>[^\]|#]+)(?:#[^\]|]*)?(?:\|[^\]]*)?\]\]/gu;
 
 function visibleMarkdown(text: string): string {
   const lines: string[] = [];
-  let fence: { character: "`" | "~"; length: number } | null = null;
+  let fenceCharacter: "`" | "~" | null = null;
+  let fenceLength = 0;
   for (const line of text.replaceAll("\r\n", "\n").split("\n")) {
     const marker = line.match(/^\s{0,3}(?<marker>`{3,}|~{3,})/u)?.groups?.marker;
     if (marker) {
       const character = marker[0] as "`" | "~";
-      if (fence?.character === character && marker.length >= fence.length) fence = null;
-      else if (!fence) fence = { character, length: marker.length };
+      if (fenceCharacter === character && marker.length >= fenceLength) {
+        fenceCharacter = null;
+        fenceLength = 0;
+      } else if (fenceCharacter === null) {
+        fenceCharacter = character;
+        fenceLength = marker.length;
+      }
       continue;
     }
-    if (!fence) lines.push(line);
+    if (fenceCharacter === null) lines.push(line);
   }
   return lines.join("\n");
 }

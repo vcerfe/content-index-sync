@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { promises as fs } from "node:fs";
 import path from "node:path";
-import { FileSystemAdapter, type App, type PluginManifest } from "obsidian";
+import type { App, FileSystemAdapter, PluginManifest } from "obsidian";
 import type { RuntimeState, SyncPlan, TransactionRecord } from "../domain/model";
 
 export interface LegacyRuntimeState {
@@ -13,11 +13,12 @@ export class RuntimeRepository {
   private readonly runtimePath: string;
 
   constructor(app: App, manifest: PluginManifest) {
-    if (!(app.vault.adapter instanceof FileSystemAdapter)) {
+    const adapter = app.vault.adapter as Partial<FileSystemAdapter>;
+    if (typeof adapter.getBasePath !== "function") {
       throw new Error("Content Index Sync 2.0 requires Obsidian's desktop file-system adapter.");
     }
     this.runtimePath = path.join(
-      app.vault.adapter.getBasePath(),
+      adapter.getBasePath(),
       app.vault.configDir,
       "plugins",
       manifest.id,

@@ -1,7 +1,7 @@
 import { promises as fs } from "node:fs";
 import path from "node:path";
 import ignore, { type Ignore } from "ignore";
-import { FileSystemAdapter, type App } from "obsidian";
+import type { App, FileSystemAdapter } from "obsidian";
 import { INDEX_FILENAME } from "../domain/constants";
 import type { ContentIndexSettings, NoteRecord, RuntimeState, ScannedNote } from "../domain/model";
 import { indexFieldsHash, parseMetadata, semanticText, sha256 } from "../domain/metadata";
@@ -23,10 +23,11 @@ export class VaultScanner {
   private readonly vaultPath: string;
 
   constructor(private readonly app: App) {
-    if (!(app.vault.adapter instanceof FileSystemAdapter)) {
+    const adapter = app.vault.adapter as Partial<FileSystemAdapter>;
+    if (typeof adapter.getBasePath !== "function") {
       throw new Error("Content Index Sync 2.0 requires Obsidian's desktop file-system adapter.");
     }
-    this.vaultPath = app.vault.adapter.getBasePath();
+    this.vaultPath = adapter.getBasePath();
   }
 
   private absolutePath(relativePath: string): string {

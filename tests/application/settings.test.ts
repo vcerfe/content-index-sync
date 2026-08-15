@@ -41,7 +41,7 @@ test("corrupt persisted settings fail explicitly instead of entering production"
     { lastSuccessfulSyncAt: 123 }
   ];
   for (const value of invalidValues) {
-    assert.throws(() => loadContentIndexSettings({ schemaVersion: 2, ...value }), undefined, JSON.stringify(value));
+    assert.throws(() => loadContentIndexSettings({ schemaVersion: 2, ...value }), Error, JSON.stringify(value));
   }
 });
 

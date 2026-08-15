@@ -8,6 +8,7 @@
     "build": "tsc --noEmit && node esbuild.config.mjs production",
     "check": "tsc --noEmit",
     "test": "node --import tsx --test tests/**/*.test.ts",
+    "test:coverage": "node --experimental-test-coverage --import tsx --test tests/**/*.test.ts",
     "lint": "eslint src tests",
     "build:cli": "node esbuild.cli.config.mjs",
     "verify": "npm run lint && npm run check && npm test && npm run build && npm run build:cli"

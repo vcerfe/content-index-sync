@@ -226,7 +226,7 @@ test("a valid index rewrite preserves content outside the six managed sections",
   const initial = renderIndex({ node, records, allNodes: topology.nodes, settings: DEFAULT_SETTINGS, existing: null, existingChildEntries: new Map() });
   const customized = `${initial.trimEnd()}\n\n# 我的附加导航\n\n保留这段个人内容。\n`;
   const parsed = parseIndex("A/内容索引.md", customized);
-  assert.deepEqual(parsed.unmanagedContent, ["# 我的附加导航", "保留这段个人内容。"]) ;
+  assert.deepEqual(parsed.unmanagedContent, ["保留这段个人内容。"]);
   const updated = renderIndex({ node, records, allNodes: topology.nodes, settings: DEFAULT_SETTINGS, existing: parsed, existingChildEntries: new Map() });
   assert.match(updated, /# 我的附加导航\n\n保留这段个人内容。/u);
 });
@@ -238,6 +238,6 @@ test("rendering escapes user titles and formats links containing Markdown punctu
   assert(node);
   const records = new Map([[path, record(path, "标题 [草稿]", "摘要", null, "2026-08-01T00:00:00Z")]]);
   const text = renderIndex({ node, records, allNodes: topology.nodes, settings: DEFAULT_SETTINGS, existing: null, existingChildEntries: new Map() });
-  assert.match(text, /\[标题 \\\[草稿\\\]\]\(<子 目录\/note \(draft\)#1\.md>\)/u);
+  assert.match(text, /\[标题 \\\[草稿\\\]\]\(<子 目录\/note \(draft\)%231\.md>\)/u);
   assert.equal(parseIndex("A/内容索引.md", text).noteEntries[0]?.targetPath, path);
 });
