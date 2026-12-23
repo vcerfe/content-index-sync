@@ -1,0 +1,9 @@
+{
+  "id": "content-index-sync",
+  "name": "Content Index Sync",
+  "version": "3.0.0",
+  "minAppVersion": "1.13.0",
+  "description": "Build folder indexes and review editable Markdown summaries.",
+  "author": "Content Index Sync Contributors",
+  "isDesktopOnly": true
+}

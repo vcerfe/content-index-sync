@@ -1,0 +1,21 @@
+{
+  "name": "content-index-sync",
+  "version": "3.0.0",
+  "private": true,
+  "description": "Build folder indexes and review editable Markdown summaries.",
+  "type": "module",
+  "scripts": {
+    "check": "tsc --noEmit",
+    "test": "node --import tsx --test test/*.test.ts",
+    "build": "node build.mjs",
+    "verify": "npm run check && npm test && npm run build && node --check release/main.js"
+  },
+  "devDependencies": {
+    "typescript": "^5.8.3",
+    "tsx": "^4.20.6",
+    "esbuild": "^0.25.5",
+    "obsidian": "^1.13.0",
+    "@types/node": "^22.15.17"
+  },
+  "license": "MIT"
+}
